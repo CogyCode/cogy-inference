@@ -4,7 +4,7 @@
 
 An inference engine for Macs with Apple silicon, written in Rust and Metal. It runs Qwen4-35B-A3B and serves an OpenAI-compatible API.
 
-Cogy is CogniTech's platform for running AI agents on your own machines, and this is its inference engine. The engine also works by itself: start it with a model and connect any app that uses the OpenAI API.
+Part of Cogy, CogniTech's AI agent platform. You can use it without Cogy.
 
 Early preview: see [Limits](#limits).
 
@@ -114,7 +114,7 @@ cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4
 
 ## With CogyServer
 
-CogyServer is the server Cogy's agents work through: it manages their models, access and jobs. The engine does not need it. If you use it, it can start and manage the engine for you: add `cogyserver-engine.json` under **Inference engines**.
+CogyServer is Cogy's server. To run the engine from it, add `cogyserver-engine.json` under **Inference engines**.
 
 ## Tests
 
