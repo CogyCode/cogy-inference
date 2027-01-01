@@ -1,0 +1,28 @@
+{
+  "key": "cogy-inference",
+  "name": "Cogy Inference",
+  "program": "target/release/cogy-inference",
+  "version": ["--version"],
+  "formats": ["mlx_folder"],
+  "start": ["serve", "--model", "{file}", "--name", "{name}", "--host", "{host}", "--port", "{port}",
+            {"when": "context", "arguments": ["--context", "{context}"]}],
+  "ready": "/health",
+  "status": ["/status"],
+  "served_name": "model",
+  "one_at_a_time": true,
+  "thinking": "template",
+  "reasoning": ["reasoning_content"],
+  "draft_flag": "--draft",
+  "options_from_help": true,
+  "settings": [
+    {"group": "Reasoning", "parameter": "chat_template_kwargs.enable_thinking", "label": "Thinking", "kind": "bool"},
+    {"group": "Reasoning", "parameter": "chat_template_kwargs.reasoning_effort", "label": "Reasoning effort", "kind": "choices", "choices": ["low", "high", "xhigh"]},
+    {"group": "Sampling", "parameter": "temperature", "label": "Temperature", "kind": "number"},
+    {"group": "Sampling", "parameter": "top_p", "label": "Top P", "kind": "number"},
+    {"group": "Sampling", "parameter": "top_k", "label": "Top K", "kind": "integer"},
+    {"group": "Sampling", "parameter": "seed", "label": "Seed", "kind": "integer"},
+    {"group": "Output", "parameter": "max_tokens", "label": "Maximum output tokens", "kind": "integer"},
+    {"group": "Output", "parameter": "stop", "label": "Stop sequences (JSON)", "kind": "json"},
+    {"group": "Tools", "parameter": "tools", "label": "Tool definitions (JSON)", "kind": "json"}
+  ]
+}

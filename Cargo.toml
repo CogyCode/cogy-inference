@@ -1,0 +1,30 @@
+[package]
+name = "cogy-inference"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+anyhow = "1.0.106"
+axum = "0.8.9"
+base64 = "0.23.1"
+block2 = "0.6.2"
+half = "2.7.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+memmap2 = "0.9.12"
+minijinja = { version = "3.1.0", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+objc2 = "0.6.5"
+objc2-core-ml = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
+tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "serialize", "convert", "normalizers", "regex"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "sync", "signal", "time"] }
+tokio-stream = "0.1.19"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

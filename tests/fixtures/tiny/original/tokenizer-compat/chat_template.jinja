@@ -1,0 +1,9 @@
+{%- for message in messages -%}
+{%- if message.role not in ('system', 'user', 'assistant') -%}{{- raise_exception('Unexpected message role ' ~ message.role) -}}{%- endif -%}
+{{- '<|im_start|>' + message.role + '\n' -}}
+{%- if message.content is string -%}{{- message.content -}}{%- else -%}
+{%- for part in message.content -%}{{- part.text if part.type == 'text' else '<|image_pad|>' -}}{%- endfor -%}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{{- '<|im_start|>assistant\n<think>' -}}
+{%- if enable_thinking is defined and not enable_thinking -%}{{- '</think>' -}}{%- endif -%}

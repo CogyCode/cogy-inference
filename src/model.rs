@@ -1,0 +1,1651 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::config::Config;
+use crate::copy::Copier;
+use crate::draft::{Draft, Pace, Target, dense};
+use crate::neural::{self, Plates};
+use crate::gpu::{Buffer, Call, Gpu, Pass, Shape};
+use crate::pool::{Pool, Traffic};
+use crate::session::{Mark, Shelf, shared};
+use crate::image::Picture;
+use crate::vision::Tower;
+use crate::weights::{Packing, Rows, Weights};
+
+pub const ROOT: &str = "language_model.model";
+const FLOAT: usize = 4;
+const SIMDS: usize = 8;
+const THREADS: usize = 32 * SIMDS;
+const CHUNK: usize = 2048;
+const MARKS: usize = 6;
+const ROOM: usize = 32768;
+const SORTED_FROM: usize = 33;
+pub const CHECKED: usize = 32;
+const STARTED_EVERY: usize = 4;
+const BLENDED: usize = 4;
+const PADDED_FROM: usize = 4;
+const LANES: usize = 4;
+const NEAR: usize = 2 * CHUNK;
+const STRIDE: usize = 8;
+const LARGE_FROM: usize = 3 * CHUNK;
+const TILED_FROM: usize = 4096;
+
+pub struct Matrix {
+    pub weight: Buffer,
+    pub scales: Buffer,
+    pub biases: Buffer,
+    pub packing: Packing,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+struct Hyper {
+    norm: Buffer,
+    down: Matrix,
+    up: Matrix,
+    inject: Option<Matrix>,
+}
+
+struct Kept {
+    joined: Buffer,
+    qkv: Buffer,
+    decay: Buffer,
+    write: Buffer,
+    memory: Buffer,
+}
+
+struct Linear {
+    plates: Option<Plates>,
+    kept: Option<Kept>,
+    qkv: Matrix,
+    gate: Matrix,
+    decay: Matrix,
+    write: Matrix,
+    conv: Buffer,
+    log_rate: Buffer,
+    rate_bias: Buffer,
+    norm: Buffer,
+    out: Matrix,
+    recent: Buffer,
+    memory: Buffer,
+}
+
+struct Attention {
+    plates: Option<Plates>,
+    query: Matrix,
+    key: Matrix,
+    value: Matrix,
+    out: Matrix,
+    query_norm: Buffer,
+    key_norm: Buffer,
+    index: Matrix,
+    index_query_norm: Buffer,
+    index_key_norm: Buffer,
+    keys: Buffer,
+    values: Buffer,
+    index_keys: Buffer,
+    index_blocks: Buffer,
+    rates: Buffer,
+    axes: Buffer,
+}
+
+enum Mixer {
+    Linear(Box<Linear>),
+    Attention(Box<Attention>),
+}
+
+struct Units {
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+}
+
+impl Units {
+    fn tiled(&self) -> bool {
+        [&self.gate, &self.up, &self.down].iter().all(|m| {
+            m.packing.group.is_multiple_of(64) && m.inputs.is_multiple_of(64) && m.outputs.is_multiple_of(8)
+        })
+    }
+}
+
+struct Experts {
+    router: Buffer,
+    units: Option<Units>,
+    shared_gate: Matrix,
+    shared_up: Matrix,
+    shared_down: Matrix,
+    shared_weight: Matrix,
+}
+
+struct Recall {
+    multipliers: Vec<i64>,
+    sizes: Vec<i64>,
+    offsets: Vec<i64>,
+    scale: f32,
+    shards: Vec<Rows>,
+    key: Matrix,
+    value: Matrix,
+    key_norm: Buffer,
+    query_norm: Buffer,
+    conv_norm: Buffer,
+    conv: Buffer,
+    recent: Buffer,
+    kept: Option<Buffer>,
+}
+
+struct Layer {
+    recall: Option<Recall>,
+    mixer_hyper: Hyper,
+    mixer: Mixer,
+    experts_hyper: Hyper,
+    experts: Experts,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub context: usize,
+    pub expert_memory: Option<usize>,
+    pub experts: Option<PathBuf>,
+    pub draft: Option<PathBuf>,
+    pub sessions: Option<Sessions>,
+    pub profiles: Option<PathBuf>,
+    pub neural: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sessions {
+    pub folder: PathBuf,
+    pub space: u64,
+}
+
+struct PictureToken {
+    row: u32,
+    column: u32,
+    last: Option<u32>,
+    seen: Vec<f32>,
+}
+
+const PICTURED: u32 = 1 << 31;
+
+fn block_places(places: &[[u32; 3]], ratio: usize, blocks: std::ops::Range<usize>) -> Vec<[u32; 3]> {
+    blocks.map(|block| places[block * ratio]).collect()
+}
+
+pub struct Model {
+    pub config: Config,
+    gpu: Gpu,
+    lanes: Vec<Gpu>,
+    weights: Weights,
+    embedding: Rows,
+    layers: Vec<Layer>,
+    last_hyper: Hyper,
+    head: Matrix,
+    context: usize,
+    room: usize,
+    tokens: Vec<u32>,
+    places: Vec<[u32; 3]>,
+    pictures: HashMap<u32, PictureToken>,
+    tower: Option<Tower>,
+    usage: Vec<u64>,
+    paged: Option<Paged>,
+    draft: Option<Draft>,
+    held: usize,
+    copier: Copier,
+    steps: [Steps; 2],
+    copied: bool,
+    pace: Pace,
+    later: usize,
+    marks: Vec<Mark>,
+    shelf: Option<Shelf>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Steps {
+    pub taken: usize,
+    pub guessed: usize,
+    pub accepted: usize,
+}
+
+struct Sorted {
+    wide: usize,
+    experts: Vec<u32>,
+    sources: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl Sorted {
+    fn new(experts: &[u32], picks: usize) -> Self {
+        let mut order: Vec<u32> = (0..experts.len() as u32).collect();
+        order.sort_by_key(|pick| experts[*pick as usize]);
+        let mut sorted = Self { wide: 0, experts: Vec::new(), sources: Vec::new(), places: vec![0; experts.len()] };
+        let same: Vec<&[u32]> = order.chunk_by(|a, b| experts[*a as usize] == experts[*b as usize]).collect();
+        for of in &same {
+            for block in of.chunks_exact(32) {
+                sorted.add(experts, block, picks);
+            }
+        }
+        sorted.wide = sorted.experts.len();
+        for of in &same {
+            for block in of.chunks_exact(32).remainder().chunks(8) {
+                sorted.add(experts, block, picks);
+            }
+        }
+        sorted
+    }
+
+    fn add(&mut self, experts: &[u32], block: &[u32], picks: usize) {
+        self.experts.push(experts[block[0] as usize]);
+        for i in 0..block.len().next_multiple_of(8) {
+            let pick = block[i.min(block.len() - 1)];
+            if i < block.len() {
+                self.places[pick as usize] = self.sources.len() as u32;
+            }
+            self.sources.push(pick / picks as u32);
+        }
+    }
+}
+
+struct Paged {
+    pool: Pool,
+    units: Units,
+}
+
+struct Loader<'a> {
+    gpu: &'a Gpu,
+    weights: &'a Weights,
+    config: &'a Config,
+    block: Option<usize>,
+}
+
+impl Loader<'_> {
+    fn dense(&self, name: &str, shape: &[usize]) -> Result<Buffer> {
+        let entry = self.weights.entry(name)?;
+        ensure!(entry.dtype == "BF16" && entry.shape == shape, "{name} is {} {:?}, not BF16 {shape:?}", entry.dtype, entry.shape);
+        self.gpu.tensor(self.weights, entry)
+    }
+
+    fn packed(&self, name: &str, lead: &[usize], inputs: usize, outputs: usize) -> Result<Matrix> {
+        let weight = self.weights.entry(&format!("{name}.weight"))?;
+        let scales = self.weights.entry(&format!("{name}.scales"))?;
+        let biases = self.weights.entry(&format!("{name}.biases"))?;
+        let rows: Vec<usize> = lead.iter().copied().chain([outputs]).collect();
+        ensure!(weight.dtype == "U32" && weight.shape.len() == rows.len() + 1 && weight.shape.starts_with(&rows),
+            "{name} is {} {:?}, not packed rows of {rows:?}", weight.dtype, weight.shape);
+        ensure!(scales.dtype == "BF16" && biases.dtype == "BF16" && scales.shape == biases.shape
+            && scales.shape.len() == rows.len() + 1 && scales.shape.starts_with(&rows), "{name} has unusable scales");
+        Ok(Matrix {
+            packing: Packing::of(name, inputs, weight.shape[rows.len()], scales.shape[rows.len()])?,
+            weight: self.gpu.tensor(self.weights, weight)?,
+            scales: self.gpu.tensor(self.weights, scales)?,
+            biases: self.gpu.tensor(self.weights, biases)?,
+            inputs,
+            outputs,
+        })
+    }
+
+    fn matrix(&self, name: &str, inputs: usize, outputs: usize) -> Result<Matrix> {
+        self.packed(name, &[], inputs, outputs)
+    }
+
+    fn hyper(&self, name: &str, writes: bool) -> Result<Hyper> {
+        let c = self.config;
+        let wide = c.hidden * c.streams;
+        Ok(Hyper {
+            norm: self.dense(&format!("{name}.hc_norm.weight"), &[wide])?,
+            down: self.matrix(&format!("{name}.input_mix_weight_down"), wide, c.stream_rank)?,
+            up: self.matrix(&format!("{name}.input_mix_weight_up"), c.stream_rank, wide)?,
+            inject: if writes { Some(self.matrix(&format!("{name}.block_inject_weight"), wide, c.streams)?) } else { None },
+        })
+    }
+
+    fn linear(&self, name: &str) -> Result<Linear> {
+        let c = self.config;
+        let values = c.linear_value_heads * c.linear_value_width;
+        let channels = 2 * c.linear_key_heads * c.linear_key_width + values;
+        let heads = c.linear_value_heads;
+        let kept = match self.block {
+            Some(rows) => Some(Kept {
+                joined: self.gpu.buffer((rows + c.linear_taps - 1) * channels * FLOAT)?,
+                qkv: self.gpu.buffer(rows * channels * FLOAT)?,
+                decay: self.gpu.buffer(rows * heads * FLOAT)?,
+                write: self.gpu.buffer(rows * heads * FLOAT)?,
+                memory: self.gpu.buffer(values * c.linear_key_width * FLOAT)?,
+            }),
+            None => None,
+        };
+        Ok(Linear {
+            plates: None,
+            kept,
+            qkv: self.matrix(&format!("{name}.in_proj_qkv"), c.hidden, channels)?,
+            gate: self.matrix(&format!("{name}.in_proj_z"), c.hidden, values)?,
+            decay: self.matrix(&format!("{name}.in_proj_a"), c.hidden, heads)?,
+            write: self.matrix(&format!("{name}.in_proj_b"), c.hidden, heads)?,
+            conv: self.dense(&format!("{name}.conv1d.weight"), &[channels, c.linear_taps, 1])?,
+            log_rate: self.dense(&format!("{name}.A_log"), &[heads])?,
+            rate_bias: self.dense(&format!("{name}.dt_bias"), &[heads])?,
+            norm: self.dense(&format!("{name}.norm.weight"), &[c.linear_value_width])?,
+            out: self.matrix(&format!("{name}.out_proj"), values, c.hidden)?,
+            recent: self.gpu.buffer((c.linear_taps - 1) * channels * FLOAT)?,
+            memory: self.gpu.buffer(values * c.linear_key_width * FLOAT)?,
+        })
+    }
+
+    fn attention(&self, name: &str, context: usize) -> Result<Attention> {
+        let c = self.config;
+        let cached = c.key_heads * c.head_width;
+        let rates = self.gpu.buffer(c.rotated / 2 * FLOAT)?;
+        let turned: Vec<f32> = (0..c.rotated / 2).map(|i| (c.rope_base as f64).powf(-2.0 * i as f64 / c.rotated as f64) as f32).collect();
+        rates.write(&turned);
+        let axes = self.gpu.buffer(c.axes.len() * FLOAT)?;
+        axes.write(&c.axes);
+        Ok(Attention {
+            plates: None,
+            rates,
+            axes,
+            query: self.matrix(&format!("{name}.q_proj"), c.hidden, 2 * c.heads * c.head_width)?,
+            key: self.matrix(&format!("{name}.k_proj"), c.hidden, cached)?,
+            value: self.matrix(&format!("{name}.v_proj"), c.hidden, cached)?,
+            out: self.matrix(&format!("{name}.o_proj"), c.heads * c.head_width, c.hidden)?,
+            query_norm: self.dense(&format!("{name}.q_norm.weight"), &[c.head_width])?,
+            key_norm: self.dense(&format!("{name}.k_norm.weight"), &[c.head_width])?,
+            index: self.matrix(&format!("{name}.indexer.index_qk_proj"), c.hidden, (c.index_heads + 1) * c.index_width)?,
+            index_query_norm: self.dense(&format!("{name}.indexer.q_layernorm.weight"), &[c.index_width])?,
+            index_key_norm: self.dense(&format!("{name}.indexer.k_layernorm.weight"), &[c.index_width])?,
+            keys: self.gpu.buffer(context * cached * 2)?,
+            values: self.gpu.buffer(context * cached * 2)?,
+            index_keys: self.gpu.buffer(context * c.index_width * FLOAT)?,
+            index_blocks: self.gpu.buffer(context.div_ceil(c.index_ratio) * c.index_width * FLOAT)?,
+        })
+    }
+
+    fn units(&self, name: &str) -> Result<Units> {
+        let c = self.config;
+        let all = [c.experts];
+        Ok(Units {
+            gate: self.packed(&format!("{name}.switch_mlp.gate_proj"), &all, c.hidden, c.expert_width)?,
+            up: self.packed(&format!("{name}.switch_mlp.up_proj"), &all, c.hidden, c.expert_width)?,
+            down: self.packed(&format!("{name}.switch_mlp.down_proj"), &all, c.expert_width, c.hidden)?,
+        })
+    }
+
+    fn paged(&self, budget: usize) -> Result<Paged> {
+        let mut units = self.units(&format!("{ROOT}.layers.0.mlp"))?;
+        let mut tensors = Vec::new();
+        for unit in ["gate_proj", "up_proj", "down_proj"] {
+            for part in ["weight", "scales", "biases"] {
+                tensors.push((0..self.config.linear_layers.len())
+                    .map(|i| self.weights.entry(&format!("{ROOT}.layers.{i}.mlp.switch_mlp.{unit}.{part}")).cloned())
+                    .collect::<Result<Vec<_>>>()?);
+            }
+        }
+        let pool = Pool::open(self.gpu, self.config.experts, tensors, budget)?;
+        for (i, matrix) in [&mut units.gate, &mut units.up, &mut units.down].into_iter().enumerate() {
+            matrix.weight = pool.part(3 * i).clone();
+            matrix.scales = pool.part(3 * i + 1).clone();
+            matrix.biases = pool.part(3 * i + 2).clone();
+        }
+        Ok(Paged { pool, units })
+    }
+
+    fn experts(&self, name: &str, mapped: bool) -> Result<Experts> {
+        let c = self.config;
+        Ok(Experts {
+            router: self.dense(&format!("{name}.gate.weight"), &[c.experts, c.hidden])?,
+            units: if mapped { Some(self.units(name)?) } else { None },
+            shared_gate: self.matrix(&format!("{name}.shared_expert.gate_proj"), c.hidden, c.shared_width)?,
+            shared_up: self.matrix(&format!("{name}.shared_expert.up_proj"), c.hidden, c.shared_width)?,
+            shared_down: self.matrix(&format!("{name}.shared_expert.down_proj"), c.shared_width, c.hidden)?,
+            shared_weight: self.matrix(&format!("{name}.shared_expert_gate"), c.hidden, 1)?,
+        })
+    }
+
+    fn recall(&self, name: &str) -> Result<Recall> {
+        let c = self.config;
+        let wide = c.hidden * c.streams;
+        let table = format!("{name}.ple_embedding");
+        let heads = (c.gram - 1) * c.gram_heads;
+        ensure!(c.recall_width.is_multiple_of(heads), "ple_embed_dim does not divide over the n-gram heads");
+        let multipliers = self.weights.integers(&format!("{table}.layer_multipliers"))?;
+        let sizes = self.weights.integers(&format!("{table}.ngram_heads_vocab_sizes"))?;
+        let offsets = self.weights.integers(&format!("{table}.ngram_heads_offsets"))?;
+        ensure!(multipliers.len() == c.gram && sizes.len() == heads && offsets.len() == heads && sizes.iter().all(|s| *s > 0),
+            "{table} has unusable hash constants");
+        let scale = self.weights.floats(&format!("{table}.ngram_embedding.weight_scale"))?;
+        let shards = (0..c.gram_shards)
+            .map(|i| Rows::open(self.weights, &format!("{table}.ngram_embedding.shards.{i}"), c.recall_width / heads))
+            .collect::<Result<Vec<_>>>()?;
+        let rows: usize = shards.iter().map(|s| s.count).sum();
+        ensure!(offsets.iter().zip(&sizes).all(|(o, s)| *o >= 0 && (o + s) as usize <= rows), "{table} is shorter than its hash range");
+        Ok(Recall {
+            multipliers,
+            sizes,
+            offsets,
+            scale: *scale.first().context("the n-gram table has no scale")?,
+            shards,
+            key: self.matrix(&format!("{name}.key_proj"), c.recall_width, wide)?,
+            value: self.matrix(&format!("{name}.value_proj"), c.recall_width, c.hidden)?,
+            key_norm: self.dense(&format!("{name}.norm_key.weight"), &[wide])?,
+            query_norm: self.dense(&format!("{name}.norm_query.weight"), &[wide])?,
+            conv_norm: self.dense(&format!("{name}.norm_conv.weight"), &[wide])?,
+            conv: self.dense(&format!("{name}.conv1d.weight"), &[wide, c.recall_taps, 1])?,
+            recent: self.gpu.buffer((c.recall_taps - 1) * c.gram * wide * FLOAT)?,
+            kept: self.block.map(|rows| self.gpu.buffer((rows + (c.recall_taps - 1) * c.gram) * wide * FLOAT)).transpose()?,
+        })
+    }
+}
+
+fn call<'a>(kernel: &'static str, buffers: &'a [&'a Buffer], parameters: &'a [u32]) -> Call<'a> {
+    Call { kernel, shape: Shape::default(), buffers, parameters, local: &[] }
+}
+
+pub fn multiply(pass: &mut Pass, m: &Matrix, x: &Buffer, y: &Buffer, rows: usize) -> Result<()> {
+    if rows > 1 {
+        let shape = Shape { bits: m.packing.bits as u32, group: m.packing.group as u32, ..Shape::default() };
+        let tiled = rows / 8 * 8;
+        let fits = m.packing.group.is_multiple_of(64) && m.inputs.is_multiple_of(64) && m.outputs.is_multiple_of(8);
+        let split = match (m.inputs, m.outputs) {
+            (4096.., 1024..8192) => 4,
+            (1024.., 4096..8192) => 2,
+            (..=512, 1024..4096) => 4,
+            _ => 0,
+        };
+        let large = m.inputs >= 1024 && m.outputs >= 2048;
+        if fits && large && (PADDED_FROM..8).contains(&rows) && x.size() >= 8 * m.inputs * FLOAT && y.size() >= 8 * m.outputs * FLOAT {
+            return multiply(pass, m, x, y, 8);
+        }
+        if fits && rows == 8 && split > 0 {
+            return pass.groups(
+                Call {
+                    kernel: "quantized_matmul_split",
+                    shape,
+                    buffers: &[&m.weight, &m.scales, &m.biases, x, y],
+                    parameters: &[m.inputs as u32, m.outputs as u32],
+                    local: &[split * 8 * 64 * FLOAT, split * 64 * FLOAT],
+                },
+                [m.outputs / 8, 1, 1], 32 * split);
+        }
+        if fits && m.outputs * tiled / 8 >= TILED_FROM {
+            let wide = rows / 32 * 32;
+            if wide > 0 {
+                pass.groups(
+                    Call {
+                        kernel: "quantized_matmul_wide",
+                        shape,
+                        buffers: &[&m.weight, &m.scales, &m.biases, x, y],
+                        parameters: &[m.inputs as u32, m.outputs as u32],
+                        local: &[4 * 8 * 64 * FLOAT],
+                    },
+                    [m.outputs.div_ceil(32), wide / 32, 1], 128)?;
+                return match rows - wide {
+                    0 => Ok(()),
+                    left => multiply(pass, m, &x.at(wide * m.inputs * FLOAT), &y.at(wide * m.outputs * FLOAT), left),
+                };
+            }
+            pass.groups(
+                Call {
+                    kernel: "quantized_matmul_tiles",
+                    shape,
+                    buffers: &[&m.weight, &m.scales, &m.biases, x, y],
+                    parameters: &[m.inputs as u32, m.outputs as u32],
+                    local: &[4 * 8 * 64 * FLOAT],
+                },
+                [m.outputs.div_ceil(32), tiled / 8, 1], 128)?;
+            return match rows - tiled {
+                0 => Ok(()),
+                left => multiply(pass, m, &x.at(tiled * m.inputs * FLOAT), &y.at(tiled * m.outputs * FLOAT), left),
+            };
+        }
+        return pass.rows("quantized_matmul_rows", shape, &[&m.weight, &m.scales, &m.biases], [m.inputs, m.outputs], x, y, rows);
+    }
+    if m.inputs >= 4096 && m.outputs >= 1024 {
+        let shape = Shape { bits: m.packing.bits as u32, group: m.packing.group as u32, ..Shape::default() };
+        return pass.groups(
+            Call {
+                kernel: "quantized_matmul_parts",
+                shape,
+                buffers: &[&m.weight, &m.scales, &m.biases, x, y],
+                parameters: &[m.inputs as u32, m.outputs as u32],
+                local: &[8 * FLOAT],
+            },
+            [m.outputs.div_ceil(2), 1, 1], 256);
+    }
+    multiply_experts(pass, m, x, y, rows, None, 1)
+}
+
+fn multiply_experts(pass: &mut Pass, m: &Matrix, x: &Buffer, y: &Buffer, rows: usize, experts: Option<&Buffer>, repeat: usize) -> Result<()> {
+    let shape = Shape { bits: m.packing.bits as u32, group: m.packing.group as u32, gather: experts.is_some(), ..Shape::default() };
+    let mut buffers = vec![&m.weight, &m.scales, &m.biases, x, y];
+    buffers.extend(experts);
+    let parameters = [m.inputs as u32, m.outputs as u32, repeat as u32];
+    if experts.is_some() && m.outputs.is_multiple_of(4) {
+        return pass.groups(Call { kernel: "quantized_matmul_fours", shape, buffers: &buffers, parameters: &parameters, local: &[] },
+            [m.outputs.div_ceil(16), rows, 1], 128);
+    }
+    pass.groups(Call { kernel: "quantized_matmul", shape, buffers: &buffers, parameters: &parameters, local: &[] },
+        [m.outputs.div_ceil(SIMDS), rows, 1], THREADS)
+}
+
+fn centered_norm(pass: &mut Pass, c: &Config, x: &Buffer, weight: &Buffer, y: &Buffer, rows: usize) -> Result<()> {
+    pass.groups(call("centered_norm", &[x, weight, y], &[c.hidden as u32, c.streams as u32, c.eps.to_bits()]), [c.streams, rows, 1], 32)
+}
+
+struct Write {
+    branch: Buffer,
+    weights: Buffer,
+}
+
+fn hyper_read(pass: &mut Pass, c: &Config, hyper: &Hyper, state: &Buffer, mixed: &Buffer, rows: usize, write: Option<Write>) -> Result<Option<Buffer>> {
+    let wide = c.hidden * c.streams;
+    let normed = pass.gpu.scratch("normed", rows * wide * FLOAT)?;
+    match &write {
+        Some(w) => pass.groups(
+            Call { local: &[4 * FLOAT], ..call("write_norm", &[state, &w.branch, &w.weights, &hyper.norm, &normed], &[c.hidden as u32, c.streams as u32, c.eps.to_bits()]) },
+            [c.streams, rows, 1], 128)?,
+        None => centered_norm(pass, c, state, &hyper.norm, &normed, rows)?,
+    }
+    let weights = match &hyper.inject {
+        Some(inject) => {
+            let weights = pass.gpu.scratch("inject", rows * c.streams * FLOAT)?;
+            multiply(pass, inject, &normed, &weights, rows)?;
+            Some(weights)
+        }
+        None => None,
+    };
+    let low = pass.gpu.scratch("low", rows * c.stream_rank * FLOAT)?;
+    if rows < SORTED_FROM {
+        let down = &hyper.down;
+        let shape = Shape { bits: down.packing.bits as u32, group: down.packing.group as u32, squash: c.streams as u32, ..Shape::default() };
+        pass.rows("quantized_matmul_rows", shape, &[&down.weight, &down.scales, &down.biases], [down.inputs, down.outputs], &normed, &low, rows)?;
+    } else {
+        multiply(pass, &hyper.down, &normed, &low, rows)?;
+        pass.threads(call("squash", &[&low], &[c.streams as u32]), [rows * c.stream_rank, 1, 1])?;
+    }
+    if rows < SORTED_FROM {
+        let up = &hyper.up;
+        let full = rows / BLENDED * BLENDED;
+        for (from, count, each) in [(0, full, BLENDED), (full, rows - full, rows - full)] {
+            if count > 0 {
+                let [low, normed, mixed] = [(&low, c.stream_rank), (&normed, wide), (mixed, c.hidden)].map(|(b, size)| b.at(from * size * FLOAT));
+                let shape = Shape { bits: up.packing.bits as u32, group: up.packing.group as u32, rows: each as u32, ..Shape::default() };
+                let parameters = [up.inputs as u32, c.hidden as u32, c.streams as u32];
+                pass.groups(Call { kernel: "hyper_blend", shape, buffers: &[&up.weight, &up.scales, &up.biases, &low, &normed, &mixed], parameters: &parameters, local: &[] },
+                    [c.hidden.div_ceil(8), count / each, 1], 256)?;
+            }
+        }
+        return Ok(weights);
+    }
+    let mix = pass.gpu.scratch("mix", rows * wide * FLOAT)?;
+    multiply(pass, &hyper.up, &low, &mix, rows)?;
+    pass.threads(call("hyper_mix", &[&normed, &mix, mixed], &[c.hidden as u32, c.streams as u32]), [c.hidden, rows, 1])?;
+    Ok(weights)
+}
+
+fn hyper_write(pass: &mut Pass, c: &Config, state: &Buffer, write: &Write, rows: usize) -> Result<()> {
+    pass.threads(call("hyper_write", &[state, &write.branch, &write.weights], &[c.hidden as u32, c.streams as u32]), [c.hidden, c.streams, rows])
+}
+
+fn convolve(pass: &mut Pass, conv: &Buffer, recent: &Buffer, joined: &Buffer, out: &Buffer,
+            [channels, taps, dilation, rows]: [usize; 4]) -> Result<()> {
+    let kept = (taps - 1) * dilation * channels;
+    pass.threads(call("causal_conv", &[joined, conv, out], &[channels as u32, taps as u32, dilation as u32]), [channels, rows, 1])?;
+    pass.threads(call("copy_floats", &[&joined.at(rows * channels * FLOAT), recent], &[]), [kept, 1, 1])
+}
+
+fn linear(pass: &mut Pass, c: &Config, l: &Linear, x: &Buffer, y: &Buffer, rows: usize, held: bool, turn: Option<&Turn>) -> Result<()> {
+    let (heads, width) = (c.linear_value_heads, c.linear_value_width);
+    let channels = l.qkv.outputs;
+    let kept = c.linear_taps - 1;
+    let [joined, qkv, decay, write] = match l.kept.as_ref().filter(|_| held) {
+        Some(k) => {
+            pass.threads(call("copy_floats", &[&l.memory, &k.memory], &[]), [heads * width * c.linear_key_width, 1, 1])?;
+            [k.joined.clone(), k.qkv.clone(), k.decay.clone(), k.write.clone()]
+        }
+        None => [
+            pass.gpu.scratch("joined", (rows + kept) * channels * FLOAT)?,
+            pass.gpu.scratch("qkv", rows * channels * FLOAT)?,
+            pass.gpu.scratch("decay", rows * heads * FLOAT)?,
+            pass.gpu.scratch("write", rows * heads * FLOAT)?,
+        ],
+    };
+    let gate = pass.gpu.scratch("gate", rows * heads * width * FLOAT)?;
+    let read = pass.gpu.scratch("read", rows * heads * width * FLOAT)?;
+    let fresh = joined.at(kept * channels * FLOAT);
+    match (turn, &l.plates) {
+        (Some(turn), Some(plates)) => {
+            plates.before(pass, x, &[&fresh, &gate], rows)?;
+            turn.wait()?;
+        }
+        _ => {
+            multiply(pass, &l.qkv, x, &fresh, rows)?;
+            multiply(pass, &l.gate, x, &gate, rows)?;
+        }
+    }
+    pass.threads(call("copy_floats", &[&l.recent, &joined], &[]), [kept * channels, 1, 1])?;
+    multiply(pass, &l.decay, x, &decay, rows)?;
+    multiply(pass, &l.write, x, &write, rows)?;
+    convolve(pass, &l.conv, &l.recent, &joined, &qkv, [channels, c.linear_taps, 1, rows])?;
+    pass.groups(call("unit_norm", &[&qkv], &[c.linear_key_width as u32, c.linear_key_heads as u32, channels as u32]),
+        [2 * c.linear_key_heads, rows, 1], 32)?;
+    remember(pass, c, l, [&qkv, &decay, &write], &read, rows)?;
+    pass.groups(call("gated_norm", &[&read, &gate, &l.norm], &[width as u32, heads as u32, c.eps.to_bits()]), [heads, rows, 1], 32)?;
+    match (turn, &l.plates) {
+        (Some(turn), Some(plates)) => plates.after(pass, &read, y, rows, || turn.pass()),
+        _ => multiply(pass, &l.out, &read, y, rows),
+    }
+}
+
+fn remember(pass: &mut Pass, c: &Config, l: &Linear, [qkv, decay, write]: [&Buffer; 3], read: &Buffer, rows: usize) -> Result<()> {
+    let (heads, width) = (c.linear_value_heads, c.linear_value_width);
+    let parameters = [rows, c.linear_key_heads, heads, c.linear_key_width, width].map(|n| n as u32);
+    pass.groups(call("gated_delta", &[qkv, decay, write, &l.log_rate, &l.rate_bias, &l.memory, read], &parameters),
+        [width.div_ceil(4 * SIMDS), heads, 1], THREADS)
+}
+
+struct Places {
+    rows: Buffer,
+    blocks: Buffer,
+}
+
+struct Rotation<'a> {
+    places: &'a Buffer,
+    width: usize,
+    heads: usize,
+    row_stride: usize,
+    head_stride: usize,
+}
+
+fn rotate(pass: &mut Pass, c: &Config, a: &Attention, [x, norm, y]: [&Buffer; 3], rows: usize, r: Rotation) -> Result<()> {
+    let parameters = [r.width as u32, r.heads as u32, r.row_stride as u32, r.head_stride as u32, c.rotated as u32, c.eps.to_bits()];
+    pass.groups(call("head_norm_rotate", &[x, norm, y, &a.rates, &a.axes, r.places], &parameters), [r.heads, rows, 1], 32)
+}
+
+fn pool(pass: &mut Pass, c: &Config, a: &Attention, places: &Buffer, done: usize, complete: usize) -> Result<()> {
+    if complete <= done {
+        return Ok(());
+    }
+    let (width, ratio) = (c.index_width, c.index_ratio);
+    let pooled = pass.gpu.scratch("pooled", (complete - done) * width * FLOAT)?;
+    pass.threads(call("pool_blocks", &[&a.index_keys.at(done * ratio * width * FLOAT), &pooled], &[width as u32, ratio as u32]),
+        [width, complete - done, 1])?;
+    rotate(pass, c, a, [&pooled, &a.index_key_norm, &a.index_blocks.at(done * width * FLOAT)], complete - done,
+        Rotation { places: places, width, heads: 1, row_stride: width, head_stride: width })
+}
+
+fn select(pass: &mut Pass, c: &Config, a: &Attention, x: &Buffer, places: &Places, past: usize, rows: usize) -> Result<Option<Buffer>> {
+    let (width, ratio) = (c.index_width, c.index_ratio);
+    let stride = a.index.outputs;
+    let projected = pass.gpu.scratch("index", rows * stride * FLOAT)?;
+    multiply(pass, &a.index, x, &projected, rows)?;
+    pass.threads(call("copy_columns", &[&projected.at(c.index_heads * width * FLOAT), &a.index_keys.at(past * width * FLOAT)],
+        &[stride as u32, width as u32]), [width, rows, 1])?;
+    let (done, complete) = (past / ratio, (past + rows) / ratio);
+    pool(pass, c, a, &places.blocks, done, complete)?;
+    if complete <= c.index_blocks {
+        return Ok(None);
+    }
+    let queries = pass.gpu.scratch("index_queries", rows * c.index_heads * width * FLOAT)?;
+    let scores = pass.gpu.scratch("index_scores", rows * complete * FLOAT)?;
+    let selected = pass.gpu.scratch("selected", rows * c.index_blocks * FLOAT)?;
+    rotate(pass, c, a, [&projected, &a.index_query_norm, &queries], rows,
+        Rotation { places: &places.rows, width, heads: c.index_heads, row_stride: stride, head_stride: width })?;
+    let parameters = [width as u32, c.index_heads as u32, complete as u32];
+    let together = if c.index_heads == 4 { 2 } else { 1 };
+    if (c.index_heads == 4 || c.index_heads.is_multiple_of(8)) && width.is_multiple_of(8) && complete >= 8 && rows.is_multiple_of(together) {
+        pass.groups(Call { kernel: "score_tiles", shape: Shape::default(), buffers: &[&queries, &a.index_blocks, &scores], parameters: &parameters,
+            local: &[64 * FLOAT] }, [complete.div_ceil(8), rows / together, 1], 32)?;
+    } else {
+        pass.threads(call("score_blocks", &[&queries, &a.index_blocks, &scores], &parameters), [complete, rows, 1])?;
+    }
+    pass.groups(
+        Call {
+            kernel: "select_blocks",
+            shape: Shape::default(),
+            buffers: &[&scores, &selected],
+            parameters: &[complete as u32, c.index_blocks as u32, past as u32, ratio as u32],
+            local: &[2048 * FLOAT, 512 * FLOAT, 4 * FLOAT],
+        },
+        [rows, 1, 1], 256)?;
+    Ok(Some(selected))
+}
+
+fn attention(pass: &mut Pass, c: &Config, a: &Attention, [x, y]: [&Buffer; 2], places: &Places, past: usize, rows: usize, turn: Option<&Turn>) -> Result<()> {
+    let (width, heads) = (c.head_width, c.heads);
+    let cached = c.key_heads * width;
+    let projected = pass.gpu.scratch("projected", rows * a.query.outputs * FLOAT)?;
+    let queries = pass.gpu.scratch("queries", rows * heads * width * FLOAT)?;
+    let raw = pass.gpu.scratch("raw", rows * cached * FLOAT)?;
+    let turned = pass.gpu.scratch("turned", rows * cached * FLOAT)?;
+    let seen = pass.gpu.scratch("seen", rows * heads * width * FLOAT)?;
+    let value = pass.gpu.scratch("value", rows * cached * FLOAT)?;
+    match (turn, &a.plates) {
+        (Some(turn), Some(plates)) => {
+            plates.before(pass, x, &[&projected, &raw, &value], rows)?;
+            turn.wait()?;
+        }
+        _ => {
+            multiply(pass, &a.query, x, &projected, rows)?;
+            multiply(pass, &a.key, x, &raw, rows)?;
+            multiply(pass, &a.value, x, &value, rows)?;
+        }
+    }
+    let selected = select(pass, c, a, x, places, past, rows)?;
+    rotate(pass, c, a, [&projected, &a.query_norm, &queries], rows,
+        Rotation { places: &places.rows, width, heads, row_stride: a.query.outputs, head_stride: 2 * width })?;
+    rotate(pass, c, a, [&raw, &a.key_norm, &turned], rows,
+        Rotation { places: &places.rows, width, heads: c.key_heads, row_stride: cached, head_stride: width })?;
+    pass.threads(call("store_half", &[&value, &a.values.at(past * cached * 2)], &[]), [rows * cached, 1, 1])?;
+    pass.threads(call("store_half", &[&turned, &a.keys.at(past * cached * 2)], &[]), [rows * cached, 1, 1])?;
+    let reach = if selected.is_some() { c.index_blocks * c.index_ratio } else { past + rows };
+    let segments = (reach / 64).clamp(1, if rows <= CHECKED { 16 } else { 1 });
+    let parts = pass.gpu.scratch("attention_parts", rows * heads * segments * (width + 2) * FLOAT)?;
+    let mut buffers = vec![&queries, &a.keys, &a.values, &parts];
+    buffers.extend(&selected);
+    let blocks = (past + rows) / c.index_ratio;
+    let parameters = [width, heads, c.key_heads, past, c.index_ratio, c.index_blocks, blocks, segments, past + rows].map(|n| n as u32);
+    pass.groups(
+        Call {
+            kernel: "attention",
+            shape: Shape { sparse: selected.is_some(), ..Shape::default() },
+            buffers: &buffers,
+            parameters: &parameters,
+            local: &[SIMDS * width * FLOAT, 2 * SIMDS * FLOAT],
+        },
+        [heads * segments, rows, 1], THREADS)?;
+    pass.threads(call("join_attention", &[&parts, &seen, &projected], &[width as u32, heads as u32, segments as u32]), [heads * width, rows, 1])?;
+    match (turn, &a.plates) {
+        (Some(turn), Some(plates)) => plates.after(pass, &seen, y, rows, || turn.pass()),
+        _ => multiply(pass, &a.out, &seen, y, rows),
+    }
+}
+
+fn route(pass: &mut Pass, c: &Config, e: &Experts, x: &Buffer, chosen: &Buffer, rows: usize) -> Result<()> {
+    let logits = pass.gpu.scratch("routes", rows * c.experts * FLOAT)?;
+    let weights = pass.gpu.scratch("route_weights", rows * c.picks * FLOAT)?;
+    dense(pass, &e.router, [c.hidden, c.experts], x, &logits, rows)?;
+    pass.groups(call("route", &[&logits, chosen, &weights], &[c.experts as u32, c.picks as u32]), [rows, 1, 1], 32)
+}
+
+enum Chosen<'a> {
+    Each(&'a Buffer),
+    Sorted(Sorted),
+}
+
+fn tiles(pass: &mut Pass, m: &Matrix, x: &Buffer, y: &Buffer, experts: &Buffer, [wide, narrow]: [usize; 2]) -> Result<()> {
+    let shape = Shape { bits: m.packing.bits as u32, group: m.packing.group as u32, gather: true, ..Shape::default() };
+    for (kernel, from, blocks) in [("quantized_matmul_wide", 0, wide), ("quantized_matmul_tiles", wide, narrow)] {
+        if blocks > 0 {
+            let rows = from * 32;
+            pass.groups(
+                Call {
+                    kernel,
+                    shape,
+                    buffers: &[&m.weight, &m.scales, &m.biases, &x.at(rows * m.inputs * FLOAT), &y.at(rows * m.outputs * FLOAT), &experts.at(from * FLOAT)],
+                    parameters: &[m.inputs as u32, m.outputs as u32],
+                    local: &[4 * 8 * 64 * FLOAT],
+                },
+                [m.outputs.div_ceil(32), blocks, 1], 128)?;
+        }
+    }
+    Ok(())
+}
+
+fn experts(pass: &mut Pass, c: &Config, e: &Experts, units: &Units, [x, y]: [&Buffer; 2], chosen: Chosen, rows: usize) -> Result<()> {
+    let picks = c.picks;
+    let run = match &chosen {
+        Chosen::Each(_) => rows * picks,
+        Chosen::Sorted(sorted) => sorted.sources.len(),
+    };
+    let weights = pass.gpu.scratch("route_weights", rows * picks * FLOAT)?;
+    let gate = pass.gpu.scratch("expert_gate", run * c.expert_width * FLOAT)?;
+    let up = pass.gpu.scratch("expert_up", run * c.expert_width * FLOAT)?;
+    let down = pass.gpu.scratch("expert_down", run * c.hidden * FLOAT)?;
+    let shared_gate = pass.gpu.scratch("shared_gate", rows * c.shared_width * FLOAT)?;
+    let shared_up = pass.gpu.scratch("shared_up", rows * c.shared_width * FLOAT)?;
+    let shared_down = pass.gpu.scratch("shared_down", rows * c.hidden * FLOAT)?;
+    let shared_weight = pass.gpu.scratch("shared_weight", rows * FLOAT)?;
+    let joined = matches!(chosen, Chosen::Each(_)) && units.gate.packing == units.up.packing && units.gate.outputs.is_multiple_of(4);
+    let mut places = None;
+    let mut sorted_experts = None;
+    match &chosen {
+        Chosen::Each(chosen) => {
+            let (g, u) = (&units.gate, &units.up);
+            if joined {
+                let shape = Shape { bits: g.packing.bits as u32, group: g.packing.group as u32, ..Shape::default() };
+                let buffers = [&g.weight, &g.scales, &g.biases, &u.weight, &u.scales, &u.biases, x, *chosen, &gate];
+                let parameters = [g.inputs as u32, g.outputs as u32, picks as u32];
+                pass.groups(Call { kernel: "expert_units", shape, buffers: &buffers, parameters: &parameters, local: &[] }, [g.outputs.div_ceil(16), run, 1], 128)?;
+            } else {
+                multiply_experts(pass, g, x, &gate, run, Some(chosen), picks)?;
+                multiply_experts(pass, u, x, &up, run, Some(chosen), picks)?;
+            }
+        }
+        Chosen::Sorted(sorted) => {
+            let most = rows * picks * 8 * FLOAT;
+            let sources = pass.gpu.scratch("expert_sources", most)?;
+            let experts = pass.gpu.scratch("expert_blocks", most / 8)?;
+            let found = pass.gpu.scratch("expert_places", most / 8)?;
+            let blocks = [sorted.wide, sorted.experts.len() - sorted.wide];
+            sources.write(&sorted.sources);
+            experts.write(&sorted.experts);
+            found.write(&sorted.places);
+            let inputs = pass.gpu.scratch("expert_inputs", run * c.hidden * FLOAT)?;
+            pass.threads(call("pick_rows", &[x, &sources, &inputs], &[c.hidden as u32]), [c.hidden, run, 1])?;
+            tiles(pass, &units.gate, &inputs, &gate, &experts, blocks)?;
+            tiles(pass, &units.up, &inputs, &up, &experts, blocks)?;
+            places = Some(found);
+            sorted_experts = Some(experts);
+        }
+    }
+    multiply(pass, &e.shared_gate, x, &shared_gate, rows)?;
+    multiply(pass, &e.shared_up, x, &shared_up, rows)?;
+    multiply(pass, &e.shared_weight, x, &shared_weight, rows)?;
+    if !joined {
+        pass.threads(call("gate_units", &[&gate, &up], &[]), [run * c.expert_width, 1, 1])?;
+    }
+    pass.threads(call("gate_units", &[&shared_gate, &shared_up], &[]), [rows * c.shared_width, 1, 1])?;
+    match (&chosen, &sorted_experts) {
+        (Chosen::Sorted(sorted), Some(experts)) => tiles(pass, &units.down, &gate, &down, experts, [sorted.wide, sorted.experts.len() - sorted.wide])?,
+        (Chosen::Each(chosen), _) => multiply_experts(pass, &units.down, &gate, &down, run, Some(chosen), 1)?,
+        (Chosen::Sorted(_), None) => unreachable!("sorted experts are written first"),
+    }
+    multiply(pass, &e.shared_down, &shared_gate, &shared_down, rows)?;
+    let mut buffers = vec![&down, &weights, &shared_down, &shared_weight, y];
+    buffers.extend(&places);
+    pass.threads(
+        Call {
+            kernel: "blend_experts",
+            shape: Shape { gather: places.is_some(), ..Shape::default() },
+            buffers: &buffers,
+            parameters: &[c.hidden as u32, picks as u32],
+            local: &[],
+        },
+        [c.hidden, rows, 1])
+}
+
+impl Recall {
+    fn look_up(&self, c: &Config, weights: &Weights, past: &[u32], tokens: &[u32]) -> Vec<f32> {
+        let history: Vec<u32> = std::iter::repeat_n(c.separator, c.gram - 1).chain(past.iter().copied()).chain(tokens.iter().copied()).collect();
+        let first = history.len() - tokens.len();
+        let mut places = Vec::with_capacity(tokens.len() * self.sizes.len());
+        for at in first..history.len() {
+            let mut mixed = (history[at] as i64).wrapping_mul(self.multipliers[0]);
+            let mut cut = false;
+            for back in 1..c.gram {
+                cut |= history[at - back] == c.separator;
+                let token = if cut { c.separator } else { history[at - back] };
+                mixed ^= (token as i64).wrapping_mul(self.multipliers[back]);
+                for head in (back - 1) * c.gram_heads..back * c.gram_heads {
+                    let mut row = (mixed.rem_euclid(self.sizes[head]) + self.offsets[head]) as usize;
+                    let mut shard = 0;
+                    while row >= self.shards[shard].count {
+                        row -= self.shards[shard].count;
+                        shard += 1;
+                    }
+                    self.shards[shard].expect(weights, row);
+                    places.push((shard, row));
+                }
+            }
+        }
+        let mut found = vec![0.0; tokens.len() * c.recall_width];
+        for ((shard, row), out) in places.into_iter().zip(found.chunks_exact_mut(self.shards[0].width)) {
+            self.shards[shard].read(weights, row, self.scale, out);
+        }
+        found
+    }
+
+    fn encode(&self, pass: &mut Pass, c: &Config, found: &[f32], state: &Buffer, rows: usize, held: bool) -> Result<()> {
+        let wide = c.hidden * c.streams;
+        let kept = (c.recall_taps - 1) * c.gram;
+        let embedded = pass.gpu.scratch("recalled", rows * c.recall_width * FLOAT)?;
+        embedded.write(found);
+        let keys = pass.gpu.scratch("recall_keys", rows * wide * FLOAT)?;
+        let key_norms = pass.gpu.scratch("recall_key_norms", rows * wide * FLOAT)?;
+        let values = pass.gpu.scratch("recall_values", rows * c.hidden * FLOAT)?;
+        let queries = pass.gpu.scratch("recall_queries", rows * wide * FLOAT)?;
+        let gated = pass.gpu.scratch("recall_gated", rows * wide * FLOAT)?;
+        let joined = match self.kept.as_ref().filter(|_| held) {
+            Some(joined) => joined.clone(),
+            None => pass.gpu.scratch("recall_joined", (rows + kept) * wide * FLOAT)?,
+        };
+        let mixed = pass.gpu.scratch("recall_mixed", rows * wide * FLOAT)?;
+        multiply(pass, &self.key, &embedded, &keys, rows)?;
+        centered_norm(pass, c, &keys, &self.key_norm, &key_norms, rows)?;
+        multiply(pass, &self.value, &embedded, &values, rows)?;
+        centered_norm(pass, c, state, &self.query_norm, &queries, rows)?;
+        pass.groups(call("recall", &[&key_norms, &queries, &values, &gated], &[c.hidden as u32, c.streams as u32]), [c.streams, rows, 1], 32)?;
+        pass.threads(call("copy_floats", &[&self.recent, &joined], &[]), [kept * wide, 1, 1])?;
+        centered_norm(pass, c, &gated, &self.conv_norm, &joined.at(kept * wide * FLOAT), rows)?;
+        convolve(pass, &self.conv, &self.recent, &joined, &mixed, [wide, c.recall_taps, c.gram, rows])?;
+        pass.threads(call("add_floats", &[&gated, state], &[]), [rows * wide, 1, 1])?;
+        pass.threads(call("add_floats", &[&mixed, state], &[]), [rows * wide, 1, 1])
+    }
+}
+
+struct Across<T>(T);
+
+unsafe impl<T> Send for Across<T> {}
+unsafe impl<T> Sync for Across<T> {}
+
+struct Turns {
+    passed: Mutex<(Vec<usize>, bool)>,
+    moved: Condvar,
+}
+
+impl Turns {
+    fn stop(&self) {
+        self.passed.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.moved.notify_all();
+    }
+}
+
+struct Turn<'a> {
+    turns: &'a Turns,
+    chunk: usize,
+    layer: Cell<usize>,
+}
+
+impl Turn<'_> {
+    fn wait(&self) -> Result<()> {
+        let Some(before) = self.chunk.checked_sub(1) else { return Ok(()) };
+        let passed = self.turns.passed.lock().unwrap_or_else(|e| e.into_inner());
+        let passed = self.turns.moved.wait_while(passed, |(passed, stopped)| !*stopped && passed[before] <= self.layer.get()).unwrap_or_else(|e| e.into_inner());
+        ensure!(!passed.1, "another part of the prompt could not be read");
+        Ok(())
+    }
+
+    fn pass(&self) {
+        self.turns.passed.lock().unwrap_or_else(|e| e.into_inner()).0[self.chunk] = self.layer.get() + 1;
+        self.turns.moved.notify_all();
+    }
+}
+
+struct Part<'a> {
+    tokens: &'a [u32],
+    recent: &'a [u32],
+    past: usize,
+    scored: usize,
+    held: bool,
+    learns: bool,
+}
+
+struct View<'a> {
+    config: &'a Config,
+    weights: &'a Weights,
+    embedding: &'a Rows,
+    pictures: &'a HashMap<u32, PictureToken>,
+    places: &'a [[u32; 3]],
+    layers: &'a [Layer],
+    last_hyper: &'a Hyper,
+    head: &'a Matrix,
+    draft: Option<&'a Draft>,
+}
+
+macro_rules! view {
+    ($model:ident) => {
+        View {
+            config: &$model.config,
+            weights: &$model.weights,
+            embedding: &$model.embedding,
+            pictures: &$model.pictures,
+            places: &$model.places,
+            layers: &$model.layers,
+            last_hyper: &$model.last_hyper,
+            head: &$model.head,
+            draft: $model.draft.as_ref(),
+        }
+    };
+}
+
+impl View<'_> {
+    fn run(&self, gpu: &mut Gpu, part: &Part, mut paged: Option<&mut Paged>, turn: Option<&Turn>) -> Result<[Buffer; 2]> {
+        let c = self.config;
+        let Part { tokens, past, scored, held, .. } = *part;
+        let rows = tokens.len();
+        let picture = c.vision.as_ref().map(|v| v.token);
+        let plain = |token: u32| if token & PICTURED == 0 { token } else { picture.unwrap_or(token) };
+        let wide = c.hidden * c.streams;
+        let mut start = vec![0.0f32; rows * wide];
+        for (token, row) in tokens.iter().zip(start.chunks_exact_mut(wide)) {
+            let (first, others) = row.split_at_mut(c.hidden);
+            match self.pictures.get(token) {
+                Some(picture) => first.copy_from_slice(&picture.seen),
+                None => self.embedding.read(self.weights, *token as usize, 1.0, first),
+            }
+            others.chunks_exact_mut(c.hidden).for_each(|stream| stream.copy_from_slice(first));
+        }
+        let recent: Vec<u32> = part.recent.iter().map(|t| plain(*t)).collect();
+        let read: Vec<u32> = tokens.iter().map(|t| plain(*t)).collect();
+        let recalled: Vec<_> = self.layers.iter()
+            .map(|layer| layer.recall.as_ref().map(|r| r.look_up(c, self.weights, &recent, &read)))
+            .collect();
+
+        let mut pass = gpu.pass()?;
+        let state = pass.gpu.scratch("state", rows * wide * FLOAT)?;
+        state.write(&start);
+        let blocks = past / c.index_ratio..(past + rows) / c.index_ratio;
+        let places = Places {
+            rows: pass.gpu.scratch("places", rows * 3 * FLOAT)?,
+            blocks: pass.gpu.scratch("block_places", blocks.len() * 3 * FLOAT)?,
+        };
+        places.rows.write(&self.places[past..past + rows]);
+        places.blocks.write(&block_places(self.places, c.index_ratio, blocks));
+        let mixed = pass.gpu.scratch("mixed", rows * c.hidden * FLOAT)?;
+        let branch = pass.gpu.scratch("branch", rows * c.hidden * FLOAT)?;
+        let picked = rows * c.picks;
+        let chosen = pass.gpu.scratch("chosen", self.layers.len() * picked * FLOAT)?;
+        let picks_of_all = chosen.clone();
+        let features = match self.draft {
+            Some(draft) => Some(pass.gpu.scratch("features", rows * c.hidden * draft.sources.len() * FLOAT)?),
+            None => None,
+        };
+        let mut write: Option<Write> = None;
+        for (i, (layer, recalled)) in self.layers.iter().zip(&recalled).enumerate() {
+            if let Some(turn) = turn {
+                turn.layer.set(i);
+                if layer.recall.is_some() {
+                    turn.wait()?;
+                }
+            }
+            if let (Some(recall), Some(found)) = (&layer.recall, recalled) {
+                if let Some(write) = write.take() {
+                    hyper_write(&mut pass, c, &state, &write, rows)?;
+                }
+                recall.encode(&mut pass, c, found, &state, rows, held)?;
+            }
+            let weights = hyper_read(&mut pass, c, &layer.mixer_hyper, &state, &mixed, rows, write.take())?;
+            match &layer.mixer {
+                Mixer::Linear(l) => linear(&mut pass, c, l, &mixed, &branch, rows, held, turn)?,
+                Mixer::Attention(a) => attention(&mut pass, c, a, [&mixed, &branch], &places, past, rows, turn)?,
+            }
+            if let (Some(draft), Some(features)) = (self.draft, &features) {
+                for at in draft.sources.iter().enumerate().filter(|(_, source)| **source == i).map(|(at, _)| at) {
+                    let stride = (c.hidden * draft.sources.len()) as u32;
+                    pass.threads(call("copy_columns", &[&mixed, &features.at(at * c.hidden * FLOAT)], &[c.hidden as u32, stride]), [c.hidden, rows, 1])?;
+                }
+            }
+            let first = Write { branch: branch.clone(), weights: weights.context("this connection does not write")? };
+            let weights = hyper_read(&mut pass, c, &layer.experts_hyper, &state, &mixed, rows, Some(first))?;
+            let picks = chosen.at(i * picked * FLOAT);
+            route(&mut pass, c, &layer.experts, &mixed, &picks, rows)?;
+            let (units, slots) = match (&layer.experts.units, paged.as_deref_mut()) {
+                (Some(units), _) if rows < SORTED_FROM || !units.tiled() => (units, None),
+                (Some(units), _) => {
+                    pass.finish()?;
+                    let found = picks.read::<u32>(picked);
+                    pass = gpu.pass()?;
+                    (units, Some(found))
+                }
+                (None, Some(paged)) => {
+                    pass.finish()?;
+                    let slots = paged.pool.admit(self.weights, i, &picks.read::<u32>(picked), rows >= SORTED_FROM)?;
+                    pass = gpu.pass()?;
+                    (&paged.units, Some(slots))
+                }
+                (None, None) => unreachable!("experts are mapped or paged"),
+            };
+            let held_slots;
+            let chosen = match &slots {
+                None => Chosen::Each(&picks),
+                Some(slots) if rows >= SORTED_FROM && units.tiled() => Chosen::Sorted(Sorted::new(slots, c.picks)),
+                Some(slots) => {
+                    held_slots = pass.gpu.scratch("slots", picked * FLOAT)?;
+                    held_slots.write(slots);
+                    Chosen::Each(&held_slots)
+                }
+            };
+            experts(&mut pass, c, &layer.experts, units, [&mixed, &branch], chosen, rows)?;
+            write = Some(Write { branch: branch.clone(), weights: weights.context("this connection does not write")? });
+            if i % STARTED_EVERY == 0 {
+                pass.start()?;
+            }
+        }
+        let logits = pass.gpu.scratch("logits", scored.max(8) * c.vocabulary * FLOAT)?;
+        let skipped = rows - scored;
+        let last = write.take().map(|w| Write { branch: w.branch.at(skipped * c.hidden * FLOAT), weights: w.weights.at(skipped * c.streams * FLOAT) });
+        if scored > 0 {
+            hyper_read(&mut pass, c, self.last_hyper, &state.at(skipped * wide * FLOAT), &mixed, scored, last)?;
+            multiply(&mut pass, self.head, &mixed, &logits, scored)?;
+        }
+        if let (Some(draft), Some(features), false) = (self.draft, &features, !part.learns) {
+            draft.learn(&mut pass, features, &places.rows, past, rows)?;
+        }
+        pass.finish()?;
+        Ok([logits, picks_of_all])
+    }
+}
+
+impl Model {
+    pub fn open(folder: &Path, options: &Options) -> Result<Self> {
+        let (context, expert_memory) = (options.context, options.expert_memory);
+        let config = Config::open(folder)?;
+        ensure!(context > 0 && context <= config.longest, "the context must be 1 to {} tokens", config.longest);
+        let mut weights = Weights::open(folder)?;
+        if let Some(experts) = &options.experts {
+            weights.replace(experts)?;
+        }
+        let gpu = Gpu::new()?;
+        let target = Target { hidden: config.hidden, vocabulary: config.vocabulary, layers: config.linear_layers.len(), context: context.min(ROOM) };
+        let draft = options.draft.as_ref().map(|folder| Draft::open(folder, &gpu, &target)).transpose()?;
+        let loader = Loader { gpu: &gpu, weights: &weights, config: &config, block: draft.as_ref().map(|_| CHECKED) };
+        let mut layers = (0..config.linear_layers.len())
+            .map(|i| {
+                let name = format!("{ROOT}.layers.{i}");
+                Ok(Layer {
+                    recall: if config.recall_layers.contains(&i) { Some(loader.recall(&format!("{name}.ple"))?) } else { None },
+                    mixer_hyper: loader.hyper(&format!("{name}.attn_hyper_connection"), true)?,
+                    mixer: if config.linear_layers[i] {
+                        Mixer::Linear(Box::new(loader.linear(&format!("{name}.linear_attn"))?))
+                    } else {
+                        Mixer::Attention(Box::new(loader.attention(&format!("{name}.self_attn"), context.min(ROOM))?))
+                    },
+                    experts_hyper: loader.hyper(&format!("{name}.mlp_hyper_connection"), true)?,
+                    experts: loader.experts(&format!("{name}.mlp"), expert_memory.is_none())?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(options.neural.is_none() || expert_memory.is_none(), "the Neural Engine reads with every expert in memory");
+        if let Some(folder) = &options.neural {
+            let opened: Vec<Result<Across<Plates>>> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..layers.len()).map(|i| {
+                    let config = &config;
+                    scope.spawn(move || Plates::open(folder, config, i).map(Across))
+                }).collect();
+                workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a Neural Engine file could not be opened")))).collect()
+            });
+            for (layer, opened) in layers.iter_mut().zip(opened) {
+                let Across(plates) = opened?;
+                let plates = Some(plates);
+                match &mut layer.mixer {
+                    Mixer::Linear(linear) => linear.plates = plates,
+                    Mixer::Attention(attention) => attention.plates = plates,
+                }
+            }
+        }
+        let lanes = if options.neural.is_some() { (0..LANES).map(|_| gpu.beside()).collect::<Result<Vec<_>>>()? } else { Vec::new() };
+        let last_hyper = loader.hyper(&format!("{ROOT}.hyper_connection_mixer"), false)?;
+        let head = loader.matrix("language_model.lm_head", config.hidden, config.vocabulary)?;
+        let embedding = Rows::open(&weights, &format!("{ROOT}.embed_tokens"), config.hidden)?;
+        ensure!(embedding.count == config.vocabulary, "the embedding does not cover the vocabulary");
+        let paged = expert_memory.map(|budget| loader.paged(budget)).transpose()?;
+        let shelf = options.sessions.as_ref()
+            .map(|s| Shelf::open(&s.folder, s.space, format!("{}|{:?}|{:?}", folder.display(), options.experts, options.draft)))
+            .transpose()?;
+        let tower = config.vision.as_ref().filter(|_| weights.has("vision_tower.pos_embed.weight"))
+            .map(|vision| Tower::open(&weights, &gpu, vision)).transpose()?;
+        let usage = vec![0; layers.len() * config.experts];
+        let model = Self { config, gpu, lanes, weights, embedding, layers, last_hyper, head, context, room: context.min(ROOM), tokens: Vec::new(), places: Vec::new(), pictures: HashMap::new(), tower, usage, paged, draft, held: 0, copier: Copier::default(), steps: Default::default(), copied: false, pace: Pace::default(), later: 0, marks: Vec::new(), shelf };
+        model.clear_state();
+        Ok(model)
+    }
+
+    fn clear_state(&self) {
+        for layer in &self.layers {
+            if let Some(recall) = &layer.recall {
+                recall.recent.clear();
+            }
+            if let Mixer::Linear(linear) = &layer.mixer {
+                linear.recent.clear();
+                linear.memory.clear();
+            }
+        }
+    }
+
+    fn running(&self) -> Vec<Buffer> {
+        self.layers.iter()
+            .flat_map(|layer| {
+                let recall = layer.recall.as_ref().map(|r| r.recent.clone());
+                let linear = match &layer.mixer {
+                    Mixer::Linear(l) => vec![l.recent.clone(), l.memory.clone()],
+                    Mixer::Attention(_) => Vec::new(),
+                };
+                recall.into_iter().chain(linear)
+            })
+            .collect()
+    }
+
+    fn make_room(&mut self, tokens: usize) -> Result<()> {
+        if tokens <= self.room {
+            return Ok(());
+        }
+        let room = tokens.max(self.room * 3 / 2).next_multiple_of(ROOM).min(self.context.max(tokens));
+        let held = self.tokens.len();
+        let (cached, index) = (self.config.key_heads * self.config.head_width * 2, self.config.index_width * FLOAT);
+        let ratio = self.config.index_ratio;
+        for layer in &mut self.layers {
+            if let Mixer::Attention(a) = &mut layer.mixer {
+                for (buffer, each) in [(&mut a.keys, cached), (&mut a.values, cached), (&mut a.index_keys, index)] {
+                    self.gpu.grow(buffer, held * each, room * each)?;
+                }
+                self.gpu.grow(&mut a.index_blocks, held / ratio * index, room.div_ceil(ratio) * index)?;
+            }
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.make_room(&self.gpu, held, room)?;
+        }
+        self.room = room;
+        Ok(())
+    }
+
+    fn grown(&self) -> Vec<(Buffer, usize)> {
+        let cached = self.config.key_heads * self.config.head_width * 2;
+        let index = self.config.index_width * FLOAT;
+        let mut grown = Vec::new();
+        for layer in &self.layers {
+            if let Mixer::Attention(a) = &layer.mixer {
+                grown.extend([(a.keys.clone(), cached), (a.values.clone(), cached), (a.index_keys.clone(), index)]);
+            }
+        }
+        grown.extend(self.draft.iter().flat_map(Draft::grown));
+        grown
+    }
+
+    pub fn mark(&mut self) {
+        let at = self.tokens.len();
+        if self.marks.last().is_some_and(|m| m.at == at) {
+            return;
+        }
+        self.gpu.rest();
+        if self.marks.len() == MARKS {
+            self.marks.remove(1);
+        }
+        let parts = self.running().iter().map(|b| b.bytes(b.size()).to_vec()).collect();
+        self.marks.push(Mark { at, parts });
+    }
+
+    fn return_to(&mut self, mark: usize) {
+        self.marks.truncate(mark + 1);
+        let mark = &self.marks[mark];
+        for (buffer, part) in self.running().iter().zip(&mark.parts) {
+            buffer.write(part);
+        }
+        self.tokens.truncate(mark.at);
+        self.places.truncate(mark.at);
+        self.copier.clear();
+    }
+
+    pub fn store(&self) -> Result<()> {
+        self.gpu.wait()?;
+        let latest = self.marks.last().map_or(0, |mark| mark.at);
+        let kept = self.marks.iter().rev().nth(1).filter(|mark| mark.at > 0 && latest - mark.at <= NEAR).or(self.marks.last());
+        if let (Some(shelf), Some(kept)) = (&self.shelf, kept)
+            && self.tokens[..kept.at].iter().all(|token| token & PICTURED == 0)
+        {
+            shelf.save(&self.tokens, kept, &self.grown())?;
+        }
+        Ok(())
+    }
+
+    pub fn resume(&mut self, prompt: &[u32]) -> Result<usize> {
+        self.gpu.wait()?;
+        let same = shared(&self.tokens, prompt);
+        if same == self.tokens.len() && same < prompt.len() && same > 0 {
+            return Ok(same);
+        }
+        let near = self.marks.iter().rposition(|m| m.at <= same && m.at < prompt.len());
+        let reach = near.map_or(0, |i| self.marks[i].at);
+        let stored = self.shelf.as_ref().map(|s| s.find(prompt, reach)).transpose()?.flatten();
+        if self.marks.last().is_some_and(|last| last.at > same) {
+            self.store()?;
+        }
+        if let Some(stored) = stored {
+            self.make_room(stored.tokens.len())?;
+            let sizes: Vec<usize> = self.running().iter().map(Buffer::size).collect();
+            let mark = stored.load(&sizes, &self.grown())?;
+            self.tokens.clone_from(&stored.tokens);
+            self.places = (0..stored.tokens.len() as u32).map(|at| [at; 3]).collect();
+            self.marks = vec![mark];
+            self.rebuild_index()?;
+            self.return_to(0);
+        } else if let Some(near) = near {
+            self.return_to(near);
+        } else {
+            self.reset();
+        }
+        Ok(self.tokens.len())
+    }
+
+    fn rebuild_index(&mut self) -> Result<()> {
+        let blocks = self.tokens.len() / self.config.index_ratio;
+        let mut pass = self.gpu.pass()?;
+        let places = pass.gpu.scratch("block_places", blocks * 3 * FLOAT)?;
+        places.write(&block_places(&self.places, self.config.index_ratio, 0..blocks));
+        for layer in &self.layers {
+            if let Mixer::Attention(a) = &layer.mixer {
+                pool(&mut pass, &self.config, a, &places, 0, blocks)?;
+            }
+        }
+        pass.finish()
+    }
+
+    pub fn reset(&mut self) {
+        self.gpu.rest();
+        self.marks.clear();
+        self.held = 0;
+        self.clear_state();
+        self.tokens.clear();
+        self.places.clear();
+        self.copier.clear();
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    pub fn context(&self) -> usize {
+        self.context
+    }
+
+    pub fn expert_usage(&self, layer: usize) -> &[u64] {
+        &self.usage[layer * self.config.experts..(layer + 1) * self.config.experts]
+    }
+
+    pub fn expect_more(&mut self, tokens: usize) {
+        self.later = tokens;
+    }
+
+    pub fn chunk(&self) -> usize {
+        CHUNK
+    }
+
+    pub fn grain(&self) -> usize {
+        if self.lanes.is_empty() { CHUNK } else { neural::ROWS }
+    }
+
+    pub fn stride(&self) -> usize {
+        if self.lanes.is_empty() { CHUNK } else { STRIDE * CHUNK }
+    }
+
+    pub fn usage(&self) -> &[u64] {
+        &self.usage
+    }
+
+    pub fn prepare(&mut self, usage: &[u64]) -> Result<usize> {
+        match &mut self.paged {
+            Some(paged) => paged.pool.prepare(&self.weights, usage),
+            None => Ok(0),
+        }
+    }
+
+    pub fn traffic(&self) -> Option<Traffic> {
+        self.paged.as_ref().map(|p| p.pool.traffic)
+    }
+
+    pub fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "there are no tokens to read");
+        let vocabulary = self.config.vocabulary;
+        let (chunk, last) = (self.chunk(), self.later);
+        let whole = tokens.len() / neural::ROWS * neural::ROWS;
+        let together = if self.lanes.is_empty() || whole < 2 * neural::ROWS { 0 } else { whole };
+        let mut logits = Vec::new();
+        if together > 0 {
+            self.later = last + tokens.len() - together;
+            logits = self.stream(&tokens[..together])?.read(vocabulary);
+        }
+        let rest = &tokens[together..];
+        for (i, part) in rest.chunks(chunk).enumerate() {
+            self.later = last + rest.len().saturating_sub((i + 1) * chunk);
+            logits = self.step(part, 1, false)?.read(vocabulary);
+        }
+        self.later = 0;
+        Ok(logits)
+    }
+
+    pub fn feed_scored(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for chunk in tokens.chunks(self.chunk()) {
+            let scored = chunk.len() * self.config.vocabulary;
+            logits.extend_from_slice(self.step(chunk, chunk.len(), false)?.floats(scored));
+        }
+        Ok(logits)
+    }
+
+    pub fn sees(&self) -> bool {
+        self.tower.is_some()
+    }
+
+    fn picture_key(key: u64, at: usize) -> u32 {
+        let mixed = (key ^ (at as u64).wrapping_mul(0x9E3779B97F4A7C15)).wrapping_mul(0xBF58476D1CE4E5B9);
+        PICTURED | (mixed >> 33) as u32
+    }
+
+    pub fn picture_tokens(&mut self, picture: &Picture) -> Result<Vec<u32>> {
+        let tower = self.tower.as_ref().context("this model cannot see pictures")?;
+        let vision = self.config.vision.as_ref().context("this model cannot see pictures")?;
+        let (rows, columns) = (picture.rows / vision.merge, picture.columns / vision.merge);
+        let keys: Vec<u32> = (0..rows * columns).map(|at| Self::picture_key(picture.key, at)).collect();
+        if !keys.iter().all(|key| self.pictures.contains_key(key)) {
+            let seen = tower.see(&mut self.gpu, &picture.patches, picture.rows, picture.columns)?;
+            ensure!(vision.out == self.config.hidden, "the vision tower is for a different model");
+            for (at, (key, seen)) in keys.iter().zip(seen.chunks_exact(vision.out)).enumerate() {
+                self.pictures.insert(*key, PictureToken {
+                    row: (at / columns) as u32,
+                    column: (at % columns) as u32,
+                    last: (at + 1 == keys.len()).then_some(rows.max(columns) as u32),
+                    seen: seen.to_vec(),
+                });
+            }
+        }
+        Ok(keys)
+    }
+
+    pub fn forget_pictures(&mut self, prompt: &[u32]) {
+        let used: std::collections::HashSet<u32> = prompt.iter().chain(&self.tokens).copied().filter(|t| t & PICTURED != 0).collect();
+        self.pictures.retain(|key, _| used.contains(key));
+    }
+
+    fn place(&self, before: Option<(u32, [u32; 3])>, token: u32) -> [u32; 3] {
+        let base = match before {
+            None => 0,
+            Some((token, place)) => match self.pictures.get(&token) {
+                Some(picture) => place[0] + picture.last.unwrap_or(0),
+                None => place[0] + 1,
+            },
+        };
+        self.pictures.get(&token).map_or([base; 3], |picture| [base, base + picture.row, base + picture.column])
+    }
+
+    pub fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub fn steps(&self) -> [Steps; 2] {
+        self.steps
+    }
+
+    pub fn guess(&mut self, anchor: u32, most: usize) -> Result<Vec<u32>> {
+        self.pace.arrive(self.tokens.len());
+        let most = most.min(CHECKED - 1).min(self.context.saturating_sub(self.tokens.len() + 1));
+        let copied = self.copier.guess(&self.tokens, anchor, most);
+        let block = self.draft.as_ref().context("there is no draft model")?.block;
+        let drafts = copied.len() + 1 < block;
+        let mut guess = if drafts {
+            let proposed = self.propose(anchor)?;
+            let likely = self.pace.worthwhile(self.tokens.len(), &proposed);
+            proposed[..likely].iter().map(|(token, _)| *token).collect()
+        } else {
+            copied
+        };
+        if let Some(pictured) = guess.iter().position(|token| token & PICTURED != 0) {
+            guess.truncate(pictured);
+        }
+        guess.truncate(most);
+        self.copied = !drafts;
+        let steps = &mut self.steps[usize::from(self.copied)];
+        steps.taken += 1;
+        steps.guessed += guess.len();
+        Ok(guess)
+    }
+
+    pub fn propose(&mut self, anchor: u32) -> Result<Vec<(u32, f32)>> {
+        let rows = self.draft.as_ref().context("there is no draft model")?.block;
+        let past = self.tokens.len();
+        if past + rows > self.context {
+            return Ok(Vec::new());
+        }
+        self.make_room(past + rows)?;
+        let c = &self.config;
+        let draft = self.draft.as_ref().context("there is no draft model")?;
+        let mut start = vec![0.0f32; rows * c.hidden];
+        for (i, row) in start.chunks_exact_mut(c.hidden).enumerate() {
+            self.embedding.read(&self.weights, if i == 0 { anchor } else { draft.mask } as usize, 1.0, row);
+        }
+        let place = self.place(self.tokens.last().copied().zip(self.places.last().copied()), anchor)[0];
+        let mut pass = self.gpu.pass()?;
+        let state = pass.gpu.scratch("draft_state", rows * c.hidden * FLOAT)?;
+        state.write(&start);
+        let places = pass.gpu.scratch("draft_places", rows * 3 * FLOAT)?;
+        places.write(&(0..rows as u32).map(|at| [place + at; 3]).collect::<Vec<_>>());
+        let [hidden, states] = draft.think(&mut pass, &state, &places, past)?;
+        let logits = pass.gpu.scratch("draft_logits", rows * c.vocabulary * FLOAT)?;
+        multiply(&mut pass, &self.head, &hidden, &logits, rows)?;
+        pass.finish()?;
+        let rank = draft.rank();
+        draft.choose(anchor, logits.at(c.vocabulary * FLOAT).floats((rows - 1) * c.vocabulary), states.at(rank * FLOAT).floats((rows - 1) * rank), c.vocabulary)
+    }
+
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        Ok(self.check(tokens)?.floats(tokens.len() * self.config.vocabulary).to_vec())
+    }
+
+    pub fn check(&mut self, tokens: &[u32]) -> Result<Buffer> {
+        ensure!(self.draft.is_some(), "there is no draft model");
+        ensure!(!tokens.is_empty() && tokens.len() <= CHECKED, "{} tokens cannot be verified at once", tokens.len());
+        let logits = self.step(tokens, tokens.len(), true)?;
+        self.held = tokens.len();
+        Ok(logits)
+    }
+
+    pub fn keep(&mut self, rows: usize) -> Result<()> {
+        let held = std::mem::take(&mut self.held);
+        ensure!(rows > 0 && rows <= held, "{rows} of {held} tokens cannot be kept");
+        let c = &self.config;
+        let past = self.tokens.len() - held;
+        let mut pass = self.gpu.pass()?;
+        if rows < held {
+            for layer in &self.layers {
+                if let Some(recall) = &layer.recall {
+                    let joined = recall.kept.as_ref().context("nothing was held")?;
+                    let wide = c.hidden * c.streams;
+                    pass.threads(call("copy_floats", &[&joined.at(rows * wide * FLOAT), &recall.recent], &[]), [(c.recall_taps - 1) * c.gram * wide, 1, 1])?;
+                }
+                if let Mixer::Linear(l) = &layer.mixer {
+                    let k = l.kept.as_ref().context("nothing was held")?;
+                    let channels = l.qkv.outputs;
+                    let size = c.linear_value_heads * c.linear_value_width;
+                    let read = pass.gpu.scratch("read", rows * size * FLOAT)?;
+                    pass.threads(call("copy_floats", &[&k.joined.at(rows * channels * FLOAT), &l.recent], &[]), [(c.linear_taps - 1) * channels, 1, 1])?;
+                    pass.threads(call("copy_floats", &[&k.memory, &l.memory], &[]), [size * c.linear_key_width, 1, 1])?;
+                    remember(&mut pass, c, l, [&k.qkv, &k.decay, &k.write], &read, rows)?;
+                }
+            }
+        }
+        if let Some(draft) = &self.draft {
+            let features = pass.gpu.scratch("features", rows * c.hidden * draft.sources.len() * FLOAT)?;
+            let places = pass.gpu.scratch("places", rows * 3 * FLOAT)?;
+            draft.learn(&mut pass, &features, &places, past, rows)?;
+        }
+        pass.leave()?;
+        self.tokens.truncate(past + rows);
+        self.places.truncate(past + rows);
+        self.steps[usize::from(self.copied)].accepted += rows - 1;
+        Ok(())
+    }
+
+    fn arrive(&mut self, tokens: &[u32]) -> Result<()> {
+        ensure!(self.held == 0, "held tokens must be kept first");
+        self.gpu.wait()?;
+        let past = self.tokens.len();
+        ensure!(past + tokens.len() <= self.context, "the context of {} tokens is full", self.context);
+        ensure!(tokens.iter().all(|t| if t & PICTURED == 0 { (*t as usize) < self.config.vocabulary } else { self.pictures.contains_key(t) }),
+            "a token is outside the vocabulary");
+        self.make_room(past + tokens.len().max(CHECKED))?;
+        for token in tokens {
+            let before = self.places.len().checked_sub(1).map(|at| (if at < past { self.tokens[at] } else { tokens[at - past] }, self.places[at]));
+            let place = self.place(before, *token);
+            self.places.push(place);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, tokens: &[u32], scored: usize, held: bool) -> Result<Buffer> {
+        self.arrive(tokens)?;
+        let (rows, past) = (tokens.len(), self.tokens.len());
+        let learns = !held && self.later < self.draft.as_ref().map_or(0, Draft::window);
+        let recent = self.tokens[past.saturating_sub(self.config.gram - 1)..].to_vec();
+        let part = Part { tokens, recent: &recent, past, scored, held, learns };
+        let view = view!(self);
+        let [logits, chosen] = view.run(&mut self.gpu, &part, self.paged.as_mut(), None)?;
+        if rows < SORTED_FROM {
+            let picked = rows * self.config.picks;
+            for (i, expert) in chosen.read::<u32>(self.layers.len() * picked).into_iter().enumerate() {
+                self.usage[i / picked * self.config.experts + expert as usize] += 1;
+            }
+        }
+        self.tokens.extend_from_slice(tokens);
+        Ok(logits)
+    }
+
+    fn stream(&mut self, tokens: &[u32]) -> Result<Buffer> {
+        self.arrive(tokens)?;
+        let (past, gram) = (self.tokens.len(), self.config.gram);
+        let size = if tokens.len() < LARGE_FROM { neural::ROWS } else { CHUNK };
+        let parts: Vec<(usize, usize)> = tokens.chunks(size).scan(past, |at, part| { *at += part.len(); Some((*at - part.len(), *at)) }).collect();
+        let (count, end) = (parts.len(), past + tokens.len());
+        let window = self.draft.as_ref().map_or(0, Draft::window);
+        self.tokens.extend_from_slice(tokens);
+        let (all, later) = (&self.tokens, self.later);
+        let view = Across(view!(self));
+        let turns = Turns { passed: Mutex::new((vec![0; count], false)), moved: Condvar::new() };
+        let lanes: Vec<_> = self.lanes.iter_mut().map(Across).collect();
+        let side = lanes.len();
+        let results: Vec<Result<Option<Across<Buffer>>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = lanes.into_iter().enumerate().map(|(lane, gpu)| {
+                let (view, turns, parts) = (&view, &turns, &parts);
+                scope.spawn(move || {
+                    let (gpu, view) = (gpu, view);
+                    let Across(gpu) = gpu;
+                    let mut last = None;
+                    for chunk in (lane..count).step_by(side) {
+                        let (from, to) = parts[chunk];
+                        let part = Part {
+                            tokens: &all[from..to],
+                            recent: &all[from.saturating_sub(gram - 1)..from],
+                            past: from,
+                            scored: usize::from(chunk + 1 == count),
+                            held: false,
+                            learns: later + end - to < window,
+                        };
+                        let turn = Turn { turns, chunk, layer: Cell::new(0) };
+                        match view.0.run(gpu, &part, None, Some(&turn)) {
+                            Ok([logits, _]) => last = (chunk + 1 == count).then_some(Across(logits)),
+                            Err(error) => {
+                                turns.stop();
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(last)
+                })
+            }).collect();
+            workers.into_iter().map(|w| w.join().unwrap_or_else(|_| { turns.stop(); Err(anyhow::anyhow!("a reading thread stopped")) })).collect()
+        });
+        self.lanes.iter_mut().for_each(Gpu::release);
+        let mut logits = None;
+        let mut failed = None;
+        for result in results {
+            match result {
+                Ok(found) => logits = found.map(|Across(b)| b).or(logits),
+                Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        if let Some(error) = failed {
+            self.reset();
+            return Err(error);
+        }
+        logits.context("nothing was read")
+    }
+}
