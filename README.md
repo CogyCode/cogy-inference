@@ -4,21 +4,21 @@
 
 An inference engine for Macs with Apple silicon, written in Rust and Metal. It runs Qwen4-35B-A3B and serves an OpenAI-compatible API.
 
-**It runs on its own. You do not need CogyServer.**
+Cogy is CogniTech's platform for running AI agents on your own machines, and this is its inference engine. The engine also works by itself: start it with a model and connect any app that uses the OpenAI API.
 
 Early preview: see [Limits](#limits).
 
 ## Quick start
 
-Needs macOS 15 or later, [Rust](https://rustup.rs) and a model folder. Xcode is not needed.
-
-The 4-bit model, Cogy-Qwen4-35B-A3B, is coming to Hugging Face. Until then, [convert the official one](#convert-the-official-model).
+Needs macOS 15 or later and [Rust](https://rustup.rs). Xcode is not needed.
 
 ```
+pip install -U huggingface_hub
+hf download CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B --local-dir Cogy-Qwen4-35B-A3B
 git clone https://github.com/CogyCode/cogy-inference.git
 cd cogy-inference
 cargo build --release
-target/release/cogy-inference serve --model <model folder> --name qwen --context 65536 --host 127.0.0.1 --port 8080
+target/release/cogy-inference serve --model ../Cogy-Qwen4-35B-A3B --name qwen --context 65536 --host 127.0.0.1 --port 8080
 ```
 
 ```
@@ -27,6 +27,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 Point any OpenAI client at `http://127.0.0.1:8080/v1`.
+
+The model is [Cogy-Qwen4-35B-A3B](https://huggingface.co/CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B), 34.7 GB. You can also [convert the official one](#convert-the-official-model) yourself.
 
 ## Speed
 
@@ -112,7 +114,7 @@ cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4
 
 ## With CogyServer
 
-Optional. CogyServer can run the engine for you: add `cogyserver-engine.json` under **Inference engines**.
+CogyServer is the server Cogy's agents work through: it manages their models, access and jobs. The engine does not need it. If you use it, it can start and manage the engine for you: add `cogyserver-engine.json` under **Inference engines**.
 
 ## Tests
 
