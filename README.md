@@ -53,7 +53,9 @@ Speed varies with the text and drops when the Mac is short of memory.
 | `--host <address>` `--port <port>` | Where it listens |
 | `--draft <folder>` | [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), for faster decode |
 | `--neural <folder>` | Neural Engine files, for faster prefill |
+| `--loop <folder>` | [Loop adapter](#loops), which runs layers 12 to 27 two or three times. Slower per token |
 | `--slots <number>` | Conversations kept in memory and answered in turns, 1 to 16. Default 1. Not with `--profiles` |
+| `--memory <GB>` | Most memory for the weights and conversations together. When it is reached, the conversation idle longest is saved and freed. Default 70% of the Mac's memory |
 | `--sessions <folder>` `--session-space <GB>` | Keeps conversations on the SSD across restarts. The files contain the conversations |
 | `--expert-memory <GB>` | Keeps only this much of the experts in RAM and reads the rest from the SSD. Slower. Not with `--neural` |
 | `--packed <file>` | Smaller weights made by `pack` |
@@ -68,6 +70,16 @@ cogy-inference neural --model <folder> --out <folder>
 ```
 
 They take 2.4 GB. With `--neural`, prompts with 2,048 or more new tokens are read on the GPU and the Neural Engine at the same time. The Neural Engine uses half precision, so wording can differ slightly from a GPU-only run. The first start is slower while macOS prepares the files.
+
+### Loops
+
+Uses the [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter by Jason Titus (MIT). `default_t2` runs the layers twice, `default_t3` three times.
+
+```
+hf download sliderforthewin/Looped-Qwen4-35B-A3B --include "mlx/default_t3/*" --local-dir looped
+```
+
+Then start the server with `--loop looped/mlx/default_t3`.
 
 ## Convert the official model
 

@@ -1717,3 +1717,70 @@ kernel void turn_patches(
     }
     for (uint i = 0; i < width; ++i) values[to + i] = half(v[i]);
 }
+
+kernel void loop_norm(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint* p [[buffer(16)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint width = p[0], streams = p[1];
+    device const float4* in = (device const float4*)(x + (size_t(group.y) * streams + group.x) * width);
+    device const float4* w = (device const float4*)(weight + group.x * width);
+    device float4* out = (device float4*)(y + size_t(group.y) * p[3] + group.x * width);
+    float total = 0;
+    for (uint i = lane; i < width / 4; i += LANES) total += dot(in[i], in[i]);
+    const float scale = rsqrt(simd_sum(total) / width + as_type<float>(p[2]));
+    for (uint i = lane; i < width / 4; i += LANES) out[i] = in[i] * scale * (1.0f + w[i]);
+}
+
+kernel void loop_enter(
+    device const float* anchor [[buffer(0)]],
+    device const float* joined [[buffer(1)]],
+    device const float* change [[buffer(2)]],
+    device const float* gate [[buffer(3)]],
+    device const float* gain [[buffer(4)]],
+    device float* state [[buffer(5)]],
+    constant uint* p [[buffer(16)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint width = p[0], streams = p[1];
+    const float eps = as_type<float>(p[2]);
+    const size_t start = (size_t(group.y) * streams + group.x) * width;
+    device const float4* a = (device const float4*)(anchor + start);
+    device const float4* b = (device const float4*)(joined + start + size_t(group.y) * streams * width);
+    device const float4* d = (device const float4*)(change + start);
+    device const float4* g = (device const float4*)(gate + group.x * width);
+    device const float4* m = (device const float4*)(gain + group.x * width);
+    device float4* out = (device float4*)(state + start);
+    float3 total = 0;
+    for (uint i = lane; i < width / 4; i += LANES) total += float3(dot(a[i], a[i]), dot(b[i], b[i]), dot(d[i], d[i]));
+    const float3 size = sqrt(simd_sum(total) / width + eps);
+    const float carried = size.x / size.y, changed = size.x / size.z;
+    for (uint i = lane; i < width / 4; i += LANES) out[i] = a[i] + g[i] * (b[i] * carried - a[i]) + m[i] * (d[i] * changed);
+}
+
+kernel void loop_blend(
+    device float* state [[buffer(0)]],
+    device const float* change [[buffer(1)]],
+    device const float* keep [[buffer(2)]],
+    device const float* gain [[buffer(3)]],
+    constant uint* p [[buffer(16)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint width = p[0], streams = p[1];
+    const size_t start = (size_t(group.y) * streams + group.x) * width;
+    device float4* x = (device float4*)(state + start);
+    device const float4* d = (device const float4*)(change + start);
+    device const float4* k = (device const float4*)(keep + group.x * width);
+    device const float4* g = (device const float4*)(gain + group.x * width);
+    float2 total = 0;
+    for (uint i = lane; i < width / 4; i += LANES) total += float2(dot(x[i], x[i]), dot(d[i], d[i]));
+    const float2 size = sqrt(simd_sum(total) / width + as_type<float>(p[2]));
+    const float changed = size.x / size.y;
+    for (uint i = lane; i < width / 4; i += LANES) x[i] = k[i] * x[i] + g[i] * (d[i] * changed);
+}

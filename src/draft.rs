@@ -12,6 +12,9 @@ const FLOAT: usize = 4;
 const SIMDS: usize = 8;
 const THREADS: usize = 32 * SIMDS;
 
+const STEP: usize = 256;
+const LATE: usize = 2048 + 2 * STEP;
+
 const PACKED: Packing = Packing { bits: 8, group: 64 };
 
 enum Large {
@@ -85,6 +88,7 @@ struct Sizes {
 
 pub struct Draft {
     sizes: Sizes,
+    pub base: usize,
     pub block: usize,
     pub mask: u32,
     pub sources: Vec<usize>,
@@ -161,6 +165,7 @@ impl Draft {
             base: tensor(&format!("{name}.base_kernel"), &[2, sizes.taps, h])?,
             shift: tensor(&format!("{name}.kernel_projection.weight"), &[2 * sizes.taps * h / sizes.group, h])?,
         });
+        let kept = sizes.window + 2 * LATE + 4096;
         let layers = (0..count(&said, "num_hidden_layers")?)
             .map(|i| {
                 let at = |name: &str, shape: &[usize]| tensor(&format!("layers.{i}.{name}.weight"), shape);
@@ -179,8 +184,8 @@ impl Draft {
                     gate: wider("mlp.gate_proj", [inner, h])?,
                     up: wider("mlp.up_proj", [inner, h])?,
                     down: wider("mlp.down_proj", [h, inner])?,
-                    keys: gpu.buffer(target.context * narrow * 2)?,
-                    values: gpu.buffer(target.context * narrow * 2)?,
+                    keys: gpu.buffer(target.context.min(kept) * narrow * 2)?,
+                    values: gpu.buffer(target.context.min(kept) * narrow * 2)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -193,6 +198,7 @@ impl Draft {
             tensor(&format!("candidate_selector.{name}"), &[target.vocabulary, sizes.rank])?;
         }
         Ok(Self {
+            base: 0,
             block: count(flash, "block_size")?,
             mask: count(flash, "mask_token_id")? as u32,
             top: count(flash, "selector_top_k")?,
@@ -231,7 +237,7 @@ impl Draft {
         dense(pass, &layer.value, sizes, x, &value, rows)?;
         self.turn(pass, [&key, &layer.key_norm, &turned], places, self.sizes.key_heads, rows)?;
         for (from, to) in [(&turned, &layer.keys), (&value, &layer.values)] {
-            pass.threads(Call { kernel: "store_half", shape: Shape::default(), buffers: &[from, &to.at(past * narrow * 2)], parameters: &[], local: &[] },
+            pass.threads(Call { kernel: "store_half", shape: Shape::default(), buffers: &[from, &to.at((past - self.base) * narrow * 2)], parameters: &[], local: &[] },
                 [rows * narrow, 1, 1])?;
         }
         Ok(())
@@ -263,7 +269,7 @@ impl Draft {
         self.remember(pass, layer, x, places, past, rows)?;
         layer.query.apply(pass, x, &query, rows)?;
         self.turn(pass, [&query, &layer.query_norm, &turned], places, s.heads, rows)?;
-        let parameters = [s.width, s.heads, s.key_heads, past, 1, 0, 0, segments, s.window].map(|n| n as u32);
+        let parameters = [s.width, s.heads, s.key_heads, past - self.base, 1, 0, 0, segments, s.window].map(|n| n as u32);
         pass.groups(
             Call {
                 kernel: "attention",
@@ -345,18 +351,39 @@ impl Draft {
         Ok(path)
     }
 
-    pub fn make_room(&mut self, gpu: &Gpu, held: usize, room: usize) -> Result<()> {
-        let each = self.sizes.key_heads * self.sizes.width * 2;
-        self.layers.iter_mut().flat_map(|l| [&mut l.keys, &mut l.values]).try_for_each(|b| gpu.grow(b, held * each, room * each))
+    fn row(&self) -> usize {
+        self.sizes.key_heads * self.sizes.width * 2
+    }
+
+    pub fn first(&self, at: usize) -> usize {
+        at.saturating_sub(self.sizes.window + STEP) / STEP * STEP
+    }
+
+    pub fn is_full(&self, end: usize) -> bool {
+        end - self.base > self.layers[0].keys.size() / self.row()
+    }
+
+    pub fn make_room(&mut self, past: usize, end: usize) {
+        if !self.is_full(end) {
+            return;
+        }
+        let row = self.row();
+        let base = self.first(end.saturating_sub(LATE)).max(self.base);
+        if past > base {
+            for buffer in self.layers.iter().flat_map(|l| [&l.keys, &l.values]) {
+                buffer.slide((base - self.base) * row, (past - base) * row);
+            }
+        }
+        self.base = base;
+    }
+
+    pub fn recent(&self, at: usize) -> Vec<(Buffer, usize)> {
+        let (row, first) = (self.row(), self.first(at));
+        self.layers.iter().flat_map(|l| [&l.keys, &l.values]).map(|b| (b.at((first - self.base) * row), (at - first) * row)).collect()
     }
 
     pub fn moving(&mut self) -> Vec<&mut Buffer> {
         self.layers.iter_mut().flat_map(|l| [&mut l.keys, &mut l.values]).collect()
-    }
-
-    pub fn grown(&self) -> Vec<(Buffer, usize)> {
-        let each = self.sizes.key_heads * self.sizes.width * 2;
-        self.layers.iter().flat_map(|l| [(l.keys.clone(), each), (l.values.clone(), each)]).collect()
     }
 
     pub fn window(&self) -> usize {

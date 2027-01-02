@@ -112,3 +112,37 @@ fn drafting_never_changes_the_answer() {
     }
     std::fs::remove_dir_all(draft).unwrap();
 }
+
+#[test]
+fn a_long_conversation_keeps_drafting_the_same() {
+    let base = std::env::temp_dir().join(format!("cogy-long-draft-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    for name in ["model.safetensors", "generation_config.json", "tokenizer.json", "chat_template.jinja"] {
+        std::fs::copy(folder().join(name), base.join(name)).unwrap();
+    }
+    let config = std::fs::read_to_string(folder().join("config.json")).unwrap();
+    std::fs::write(base.join("config.json"), config.replace("\"max_position_embeddings\": 4096", "\"max_position_embeddings\": 65536")).unwrap();
+    let draft = random_draft("long");
+    let tokens: Vec<u32> = (0..30000u32).map(|i| (i * 7 + i / 11 + i * i % 13) % 100 + 1).collect();
+    let open = || Model::open(&base, &Options { context: 40000, draft: Some(draft.clone()), ..Options::default() }).unwrap();
+    let (mut whole, mut parts) = (open(), open());
+    whole.feed(&tokens[..29000]).unwrap();
+    let mut at = 0;
+    for size in [700, 2048, 5, 9000, 3000, 31, 8000, 4000, 2216] {
+        parts.feed(&tokens[at..at + size]).unwrap();
+        at += size;
+        parts.mark();
+    }
+    assert_eq!(at, 29000);
+    let wanted = whole.propose(5).unwrap();
+    assert!(!wanted.is_empty());
+    let same = |found: &[(u32, f32)]| found.len() == wanted.len() && found.iter().zip(&wanted).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-2);
+    let found = parts.propose(5).unwrap();
+    assert!(same(&found), "{found:?} {wanted:?}");
+    parts.feed(&tokens[29000..]).unwrap();
+    assert_eq!(parts.resume(&[&tokens[..29000], &[3, 4][..]].concat()).unwrap(), 29000);
+    let found = parts.propose(5).unwrap();
+    assert!(same(&found), "{found:?} {wanted:?}");
+    std::fs::remove_dir_all(draft).unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}

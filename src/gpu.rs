@@ -57,6 +57,10 @@ impl Buffer {
         unsafe { self.inner.contents().as_ptr().byte_add(self.offset + offset).cast() }
     }
 
+    pub fn slide(&self, from: usize, count: usize) {
+        unsafe { std::ptr::copy(self.pointer(from, count), self.pointer(0, count), count) }
+    }
+
     pub fn clear(&self) {
         unsafe { std::ptr::write_bytes(self.inner.contents().as_ptr().byte_add(self.offset).cast::<u8>(), 0, self.size()) }
     }
@@ -72,6 +76,10 @@ pub struct Shape {
     pub rows: u32,
     pub squash: u32,
     pub whole: bool,
+}
+
+unsafe extern "C" {
+    fn sysctlbyname(name: *const std::ffi::c_char, old: *mut c_void, length: *mut usize, new: *mut c_void, size: usize) -> i32;
 }
 
 pub struct Gpu {
@@ -158,6 +166,13 @@ impl Gpu {
 
     pub fn most(&self) -> usize {
         self.device.recommendedMaxWorkingSetSize() as usize
+    }
+
+    pub fn physical() -> Result<usize> {
+        let (mut bytes, mut length) = (0u64, size_of::<u64>());
+        let failed = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut length, std::ptr::null_mut(), 0) };
+        ensure!(failed == 0 && bytes > 0, "this Mac does not say how much memory it has");
+        Ok(bytes as usize)
     }
 
     pub fn release(&mut self) {
@@ -276,9 +291,9 @@ fn succeeded<'a>(mut commands: impl Iterator<Item = &'a Object<dyn MTLCommandBuf
 fn outputs(kernel: &str) -> &'static [usize] {
     match kernel {
         "write_norm" => &[0, 4],
-        "squash" | "gelu" | "hyper_write" | "unit_norm" | "gated_norm" | "gate_units" => &[0],
+        "squash" | "gelu" | "hyper_write" | "unit_norm" | "gated_norm" | "gate_units" | "loop_blend" => &[0],
         "to_neural" | "from_neural" | "copy_floats" | "add_bias" | "copy_columns" | "store_half" | "add_floats" | "pool_blocks" | "select_blocks" | "join_attention" => &[1],
-        "dense_matmul" | "pick_rows" | "centered_norm" | "hyper_mix" | "causal_conv" | "head_norm_rotate" | "score_blocks" | "score_tiles" => &[2],
+        "dense_matmul" | "pick_rows" | "centered_norm" | "hyper_mix" | "causal_conv" | "head_norm_rotate" | "score_blocks" | "score_tiles" | "loop_norm" => &[2],
         "recall" | "layer_norm" | "attention" | "attention_tiles" | "local_conv" => &[3],
         "quantized_matmul" | "quantized_matmul_parts" | "quantized_matmul_rows" | "quantized_matmul_tiles" | "quantized_matmul_wide" | "quantized_matmul_team" | "quantized_matmul_shares" | "quantized_matmul_fours" | "quantized_matmul_split" | "blend_experts" => &[4],
         "turn_patches" => &[2, 3, 4],
@@ -286,7 +301,7 @@ fn outputs(kernel: &str) -> &'static [usize] {
         "delta_tiles" => &[1],
         "delta_plan" => &[5],
         "delta_memory" => &[2, 3],
-        "hyper_blend" | "hyper_blend_tiles" => &[5],
+        "hyper_blend" | "hyper_blend_tiles" | "loop_enter" => &[5],
         "expert_units" => &[8],
         "route" | "route_few" => &[1, 2],
         other => panic!("kernel {other} does not say what it writes"),

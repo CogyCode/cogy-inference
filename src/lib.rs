@@ -6,6 +6,7 @@ pub mod draft;
 pub mod generate;
 pub mod gpu;
 pub mod image;
+pub mod loops;
 pub mod model;
 pub mod neural;
 pub mod pack;

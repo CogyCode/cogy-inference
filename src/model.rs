@@ -2,13 +2,14 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::config::Config;
 use crate::copy::Copier;
 use crate::draft::{Draft, Pace, Target, dense};
+use crate::loops::Loops;
 use crate::neural::{self, Plates};
 use crate::gpu::{Buffer, Call, Gpu, Pass, Shape};
 use crate::pool::{Pool, Traffic};
@@ -37,9 +38,14 @@ const TILED_FROM: usize = 4096;
 const FEW: usize = 512;
 const PLANNED_FROM: usize = 16;
 const MOST_SLOTS: usize = 16;
+const RING: usize = 8 * CHUNK;
+const GROWN: usize = 2 * ROOM;
 const SPARE: usize = 3 << 30;
+const SHARE_OF_MEMORY: usize = 70;
+const SAMPLE: usize = 64;
 const PLAN: usize = 6 * 64;
 
+#[derive(Clone)]
 pub struct Matrix {
     pub weight: Buffer,
     pub scales: Buffer,
@@ -49,6 +55,7 @@ pub struct Matrix {
     pub outputs: usize,
 }
 
+#[derive(Clone)]
 struct Hyper {
     norm: Buffer,
     down: Matrix,
@@ -56,6 +63,7 @@ struct Hyper {
     inject: Option<Matrix>,
 }
 
+#[derive(Clone)]
 struct Kept {
     joined: Buffer,
     qkv: Buffer,
@@ -64,8 +72,9 @@ struct Kept {
     memory: Buffer,
 }
 
+#[derive(Clone)]
 struct Linear {
-    plates: Option<Plates>,
+    plates: Option<Arc<Plates>>,
     kept: Option<Kept>,
     qkv: Matrix,
     gate: Matrix,
@@ -80,8 +89,9 @@ struct Linear {
     memory: Buffer,
 }
 
+#[derive(Clone)]
 struct Attention {
-    plates: Option<Plates>,
+    plates: Option<Arc<Plates>>,
     query: Matrix,
     key: Matrix,
     value: Matrix,
@@ -104,6 +114,7 @@ enum Mixer {
     Attention(Box<Attention>),
 }
 
+#[derive(Clone)]
 struct Units {
     gate: Matrix,
     up: Matrix,
@@ -118,6 +129,7 @@ impl Units {
     }
 }
 
+#[derive(Clone)]
 struct Experts {
     router: Buffer,
     units: Option<Units>,
@@ -144,6 +156,8 @@ struct Recall {
 }
 
 struct Layer {
+    at: usize,
+    turn: usize,
     recall: Option<Recall>,
     mixer_hyper: Hyper,
     mixer: Mixer,
@@ -160,12 +174,14 @@ pub struct Options {
     pub sessions: Option<Sessions>,
     pub profiles: Option<PathBuf>,
     pub neural: Option<PathBuf>,
+    pub loops: Option<PathBuf>,
     pub slots: usize,
+    pub memory: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { context: 0, expert_memory: None, experts: None, draft: None, sessions: None, profiles: None, neural: None, slots: 1 }
+        Self { context: 0, expert_memory: None, experts: None, draft: None, sessions: None, profiles: None, neural: None, loops: None, slots: 1, memory: None }
     }
 }
 
@@ -206,6 +222,7 @@ pub struct Model {
     usage: Vec<u64>,
     paged: Option<Paged>,
     draft: Option<Draft>,
+    loops: Option<Loops>,
     held: usize,
     copier: Copier,
     steps: [Steps; 2],
@@ -218,6 +235,7 @@ pub struct Model {
     parked: Vec<Option<Seat>>,
     fresh: Vec<usize>,
     neural: Neural,
+    limit: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -229,6 +247,7 @@ pub struct Neural {
 
 struct Seat {
     buffers: Vec<Buffer>,
+    drafted: usize,
     room: usize,
     tokens: Vec<u32>,
     places: Vec<[u32; 3]>,
@@ -336,21 +355,43 @@ impl Loader<'_> {
         })
     }
 
+    fn kept(&self, channels: usize) -> Result<Option<Kept>> {
+        let c = self.config;
+        let (values, heads) = (c.linear_value_heads * c.linear_value_width, c.linear_value_heads);
+        self.block.map(|rows| Ok(Kept {
+            joined: self.gpu.buffer((rows + c.linear_taps - 1) * channels * FLOAT)?,
+            qkv: self.gpu.buffer(rows * channels * FLOAT)?,
+            decay: self.gpu.buffer(rows * heads * FLOAT)?,
+            write: self.gpu.buffer(rows * heads * FLOAT)?,
+            memory: self.gpu.buffer(values * c.linear_key_width * FLOAT)?,
+        })).transpose()
+    }
+
+    fn again(&self, layer: &Layer, turn: usize) -> Result<Layer> {
+        let mixer = match &layer.mixer {
+            Mixer::Linear(l) => Mixer::Linear(Box::new(Linear {
+                kept: self.kept(l.qkv.outputs)?,
+                recent: self.gpu.buffer(l.recent.size())?,
+                memory: self.gpu.buffer(l.memory.size())?,
+                ..(**l).clone()
+            })),
+            Mixer::Attention(a) => Mixer::Attention(Box::new(Attention {
+                keys: self.gpu.buffer(a.keys.size())?,
+                values: self.gpu.buffer(a.values.size())?,
+                index_keys: self.gpu.buffer(a.index_keys.size())?,
+                index_blocks: self.gpu.buffer(a.index_blocks.size())?,
+                ..(**a).clone()
+            })),
+        };
+        Ok(Layer { at: layer.at, turn, recall: None, mixer_hyper: layer.mixer_hyper.clone(), mixer, experts_hyper: layer.experts_hyper.clone(), experts: layer.experts.clone() })
+    }
+
     fn linear(&self, name: &str) -> Result<Linear> {
         let c = self.config;
         let values = c.linear_value_heads * c.linear_value_width;
         let channels = 2 * c.linear_key_heads * c.linear_key_width + values;
         let heads = c.linear_value_heads;
-        let kept = match self.block {
-            Some(rows) => Some(Kept {
-                joined: self.gpu.buffer((rows + c.linear_taps - 1) * channels * FLOAT)?,
-                qkv: self.gpu.buffer(rows * channels * FLOAT)?,
-                decay: self.gpu.buffer(rows * heads * FLOAT)?,
-                write: self.gpu.buffer(rows * heads * FLOAT)?,
-                memory: self.gpu.buffer(values * c.linear_key_width * FLOAT)?,
-            }),
-            None => None,
-        };
+        let kept = self.kept(channels)?;
         Ok(Linear {
             plates: None,
             kept,
@@ -391,7 +432,7 @@ impl Loader<'_> {
             index_key_norm: self.dense(&format!("{name}.indexer.k_layernorm.weight"), &[c.index_width])?,
             keys: self.gpu.buffer(context * cached * 2)?,
             values: self.gpu.buffer(context * cached * 2)?,
-            index_keys: self.gpu.buffer(context * c.index_width * FLOAT)?,
+            index_keys: self.gpu.buffer(RING * c.index_width * FLOAT)?,
             index_blocks: self.gpu.buffer(context.div_ceil(c.index_ratio) * c.index_width * FLOAT)?,
         })
     }
@@ -762,14 +803,22 @@ fn rotate(pass: &mut Pass, c: &Config, a: &Attention, [x, norm, y]: [&Buffer; 3]
     pass.groups(call("head_norm_rotate", &[x, norm, y, &a.rates, &a.axes, r.places], &parameters), [r.heads, rows, 1], 32)
 }
 
+fn around(from: usize, count: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let at = from % RING;
+    let first = count.min(RING - at);
+    [(at, 0, first), (0, first, count - first)].into_iter().filter(|(_, _, count)| *count > 0)
+}
+
 fn pool(pass: &mut Pass, c: &Config, a: &Attention, places: &Buffer, done: usize, complete: usize) -> Result<()> {
     if complete <= done {
         return Ok(());
     }
     let (width, ratio) = (c.index_width, c.index_ratio);
     let pooled = pass.gpu.scratch("pooled", (complete - done) * width * FLOAT)?;
-    pass.threads(call("pool_blocks", &[&a.index_keys.at(done * ratio * width * FLOAT), &pooled], &[width as u32, ratio as u32]),
-        [width, complete - done, 1])?;
+    for (at, from, count) in around(done * ratio, (complete - done) * ratio) {
+        pass.threads(call("pool_blocks", &[&a.index_keys.at(at * width * FLOAT), &pooled.at(from / ratio * width * FLOAT)], &[width as u32, ratio as u32]),
+            [width, count / ratio, 1])?;
+    }
     rotate(pass, c, a, [&pooled, &a.index_key_norm, &a.index_blocks.at(done * width * FLOAT)], complete - done,
         Rotation { places: places, width, heads: 1, row_stride: width, head_stride: width })
 }
@@ -779,8 +828,10 @@ fn select(pass: &mut Pass, c: &Config, a: &Attention, x: &Buffer, places: &Place
     let stride = a.index.outputs;
     let projected = pass.gpu.scratch("index", rows * stride * FLOAT)?;
     multiply(pass, &a.index, x, &projected, rows)?;
-    pass.threads(call("copy_columns", &[&projected.at(c.index_heads * width * FLOAT), &a.index_keys.at(past * width * FLOAT)],
-        &[stride as u32, width as u32]), [width, rows, 1])?;
+    for (at, from, count) in around(past, rows) {
+        pass.threads(call("copy_columns", &[&projected.at((from * stride + c.index_heads * width) * FLOAT), &a.index_keys.at(at * width * FLOAT)],
+            &[stride as u32, width as u32]), [width, count, 1])?;
+    }
     let (done, complete) = (past / ratio, (past + rows) / ratio);
     pool(pass, c, a, &places.blocks, done, complete)?;
     if complete <= c.index_blocks {
@@ -1074,6 +1125,7 @@ struct View<'a> {
     last_hyper: &'a Hyper,
     head: &'a Matrix,
     draft: Option<&'a Draft>,
+    loops: Option<&'a Loops>,
 }
 
 macro_rules! view {
@@ -1088,6 +1140,7 @@ macro_rules! view {
             last_hyper: &$model.last_hyper,
             head: &$model.head,
             draft: $model.draft.as_ref(),
+            loops: $model.loops.as_ref(),
         }
     };
 }
@@ -1148,13 +1201,30 @@ impl View<'_> {
                 }
                 recall.encode(&mut pass, c, found, &state, rows, held)?;
             }
+            if let Some(loops) = self.loops {
+                let starts = layer.at == loops.first;
+                let blends = layer.turn > 0 && loops.blends(layer.at);
+                if starts || blends {
+                    if let Some(write) = write.take() {
+                        hyper_write(&mut pass, c, &state, &write, rows)?;
+                    }
+                }
+                match layer.turn {
+                    0 if starts => loops.leave(&mut pass, c, &state, rows)?,
+                    turn if starts => loops.enter(&mut pass, c, &state, turn, rows)?,
+                    _ => {}
+                }
+                if blends {
+                    loops.blend(&mut pass, c, &state, layer.at, layer.turn, rows)?;
+                }
+            }
             let weights = hyper_read(&mut pass, c, &layer.mixer_hyper, &state, &mixed, rows, write.take())?;
             match &layer.mixer {
                 Mixer::Linear(l) => linear(&mut pass, c, l, &mixed, &branch, rows, held, turn)?,
                 Mixer::Attention(a) => attention(&mut pass, c, a, [&mixed, &branch], &places, past, rows, turn)?,
             }
             if let (Some(draft), Some(features)) = (self.draft, &features) {
-                for at in draft.sources.iter().enumerate().filter(|(_, source)| **source == i).map(|(at, _)| at) {
+                for at in draft.sources.iter().enumerate().filter(|(_, source)| **source == layer.at).map(|(at, _)| at) {
                     let stride = (c.hidden * draft.sources.len()) as u32;
                     pass.threads(call("copy_columns", &[&mixed, &features.at(at * c.hidden * FLOAT)], &[c.hidden as u32, stride]), [c.hidden, rows, 1])?;
                 }
@@ -1173,7 +1243,7 @@ impl View<'_> {
                 }
                 (None, Some(paged)) => {
                     pass.finish()?;
-                    let slots = paged.pool.admit(self.weights, i, &picks.read::<u32>(picked), rows >= SORTED_FROM)?;
+                    let slots = paged.pool.admit(self.weights, layer.at, &picks.read::<u32>(picked), rows >= SORTED_FROM)?;
                     pass = gpu.pass()?;
                     (&paged.units, Some(slots))
                 }
@@ -1222,6 +1292,10 @@ impl Model {
             weights.replace(experts)?;
         }
         let gpu = Gpu::new()?;
+        let limit = match options.memory {
+            Some(limit) => limit,
+            None => Gpu::physical()? / 100 * SHARE_OF_MEMORY,
+        }.min(gpu.most());
         let target = Target { hidden: config.hidden, vocabulary: config.vocabulary, layers: config.linear_layers.len(), context: context.min(ROOM) };
         let draft = options.draft.as_ref().map(|folder| Draft::open(folder, &gpu, &target)).transpose()?;
         let loader = Loader { gpu: &gpu, weights: &weights, config: &config, block: draft.as_ref().map(|_| CHECKED) };
@@ -1229,6 +1303,8 @@ impl Model {
             .map(|i| {
                 let name = format!("{ROOT}.layers.{i}");
                 Ok(Layer {
+                    at: i,
+                    turn: 0,
                     recall: if config.recall_layers.contains(&i) { Some(loader.recall(&format!("{name}.ple"))?) } else { None },
                     mixer_hyper: loader.hyper(&format!("{name}.attn_hyper_connection"), true)?,
                     mixer: if config.linear_layers[i] {
@@ -1252,12 +1328,20 @@ impl Model {
             });
             for (layer, opened) in layers.iter_mut().zip(opened) {
                 let Across(plates) = opened?;
-                let plates = Some(plates);
+                let plates = Some(Arc::new(plates));
                 match &mut layer.mixer {
                     Mixer::Linear(linear) => linear.plates = plates,
                     Mixer::Attention(attention) => attention.plates = plates,
                 }
             }
+        }
+        let loops = options.loops.as_ref().map(|folder| Loops::open(folder, &gpu, &config)).transpose()?;
+        if let Some(loops) = &loops {
+            let more = (1..loops.passes)
+                .flat_map(|turn| (loops.first..loops.end).map(move |at| (turn, at)))
+                .map(|(turn, at)| loader.again(&layers[at], turn))
+                .collect::<Result<Vec<_>>>()?;
+            layers.splice(loops.end..loops.end, more);
         }
         let lanes = if options.neural.is_some() { (0..LANES).map(|_| gpu.beside()).collect::<Result<Vec<_>>>()? } else { Vec::new() };
         let last_hyper = loader.hyper(&format!("{ROOT}.hyper_connection_mixer"), false)?;
@@ -1266,12 +1350,15 @@ impl Model {
         ensure!(embedding.count == config.vocabulary, "the embedding does not cover the vocabulary");
         let paged = expert_memory.map(|budget| loader.paged(budget)).transpose()?;
         let shelf = options.sessions.as_ref()
-            .map(|s| Shelf::open(&s.folder, s.space, format!("{}|{:?}|{:?}", folder.display(), options.experts, options.draft)))
+            .map(|s| {
+                let looped = options.loops.iter().map(|l| format!("|{}", l.display())).collect::<String>();
+                Shelf::open(&s.folder, s.space, format!("2|{}|{:?}|{:?}{looped}", folder.display(), options.experts, options.draft))
+            })
             .transpose()?;
         let tower = config.vision.as_ref().filter(|_| weights.has("vision_tower.pos_embed.weight"))
             .map(|vision| Tower::open(&weights, &gpu, vision)).transpose()?;
-        let usage = vec![0; layers.len() * config.experts];
-        let mut model = Self { config, gpu, lanes, weights, embedding, layers, last_hyper, head, context, room: context.min(ROOM), tokens: Vec::new(), places: Vec::new(), pictures: HashMap::new(), tower, usage, paged, draft, held: 0, copier: Copier::default(), steps: Default::default(), copied: false, pace: Pace::default(), later: 0, marks: Vec::new(), shelf, seat: 0, parked: (0..options.slots).map(|_| None).collect(), fresh: Vec::new(), neural: Neural::default() };
+        let usage = vec![0; config.linear_layers.len() * config.experts];
+        let mut model = Self { config, gpu, lanes, weights, embedding, layers, last_hyper, head, context, room: context.min(ROOM), tokens: Vec::new(), places: Vec::new(), pictures: HashMap::new(), tower, usage, paged, draft, loops, held: 0, copier: Copier::default(), steps: Default::default(), copied: false, pace: Pace::default(), later: 0, marks: Vec::new(), shelf, seat: 0, parked: (0..options.slots).map(|_| None).collect(), fresh: Vec::new(), neural: Neural::default(), limit };
         model.fresh = model.moving().iter().map(|b| b.size()).collect();
         model.clear_state();
         Ok(model)
@@ -1306,6 +1393,9 @@ impl Model {
         for (here, there) in self.moving().into_iter().zip(&mut seat.buffers) {
             std::mem::swap(here, there);
         }
+        if let Some(draft) = &mut self.draft {
+            std::mem::swap(&mut draft.base, &mut seat.drafted);
+        }
         std::mem::swap(&mut self.room, &mut seat.room);
         std::mem::swap(&mut self.tokens, &mut seat.tokens);
         std::mem::swap(&mut self.places, &mut seat.places);
@@ -1324,6 +1414,7 @@ impl Model {
             Some(other) => other,
             None => Seat {
                 buffers: self.fresh.iter().map(|size| self.gpu.buffer(*size)).collect::<Result<_>>()?,
+                drafted: 0,
                 room: self.context.min(ROOM),
                 tokens: Vec::new(),
                 places: Vec::new(),
@@ -1344,8 +1435,7 @@ impl Model {
     pub fn leave(&mut self, seat: usize) -> Result<()> {
         if seat == self.seat {
             self.store()?;
-            self.reset();
-            return Ok(());
+            return self.shrink();
         }
         if let Some(mut other) = self.parked[seat].take() {
             self.gpu.wait()?;
@@ -1358,6 +1448,26 @@ impl Model {
         Ok(())
     }
 
+    fn shrink(&mut self) -> Result<()> {
+        self.reset();
+        let sizes = self.fresh.clone();
+        for (at, size) in sizes.into_iter().enumerate() {
+            if self.moving()[at].size() > size {
+                let made = self.gpu.buffer(size)?;
+                let old = std::mem::replace(self.moving().swap_remove(at), made);
+                self.gpu.forget(&old);
+            }
+        }
+        self.room = self.context.min(ROOM);
+        Ok(())
+    }
+
+    pub fn give_up(&mut self) -> Result<()> {
+        let stored = self.gpu.wait().or_else(|_| self.gpu.wait()).and_then(|_| self.store());
+        self.shrink()?;
+        stored
+    }
+
     pub fn store_all(&mut self) -> Result<()> {
         self.store()?;
         let here = self.seat;
@@ -1365,7 +1475,7 @@ impl Model {
     }
 
     pub fn memory(&self) -> [usize; 2] {
-        [self.gpu.used(), self.gpu.most()]
+        [self.gpu.used(), self.limit]
     }
 
     pub fn slots(&self) -> usize {
@@ -1396,18 +1506,46 @@ impl Model {
         marks.iter().rev().find(|m| m.at <= same && m.at < prompt.len()).map_or(0, |m| m.at)
     }
 
-    pub fn fits(&self, seat: usize, tokens: usize) -> bool {
-        let each = 2 * self.config.key_heads * self.config.head_width * 2 + self.config.index_width * FLOAT * 5 / 4;
-        let layers = self.config.linear_layers.iter().filter(|linear| !**linear).count();
-        let drafted: usize = self.draft.iter().flat_map(Draft::grown).map(|(_, each)| each).sum();
+    pub fn changed_at(&self, seat: usize, prompt: &[u32]) -> Option<usize> {
+        let (tokens, _) = self.seated(seat)?;
+        if tokens.len() < 8 * SAMPLE {
+            return None;
+        }
+        let found = [5, 7, 9].into_iter().filter(|tenth| {
+            let at = tokens.len() / 10 * tenth;
+            prompt.windows(SAMPLE).any(|window| window == &tokens[at..at + SAMPLE])
+        }).count();
+        (found >= 2).then(|| shared(tokens, prompt))
+    }
+
+    fn each(&self) -> usize {
+        self.grown().iter().map(|(_, each)| each).sum()
+    }
+
+    fn wider(&self, room: usize, tokens: usize) -> usize {
+        if tokens <= room {
+            return room;
+        }
+        tokens.max(room + (room / 2).min(GROWN)).next_multiple_of(ROOM).min(self.context.max(tokens))
+    }
+
+    pub fn needs(&self, seat: usize, tokens: usize) -> usize {
         let held = match seat {
             seat if seat == self.seat => self.room,
-            seat => self.parked[seat].as_ref().map_or(0, |s| s.room),
+            seat => self.parked[seat].as_ref().map_or(self.context.min(ROOM), |s| s.room),
         };
         let start = if self.is_open(seat) { 0 } else { self.fresh.iter().sum() };
-        let room = if tokens > held { tokens.max(held * 3 / 2) } else { held };
-        let more = (room - held) * (each * layers + drafted);
-        self.gpu.used() + start + more + SPARE <= self.gpu.most()
+        self.gpu.used() + start + (self.wider(held, tokens) - held) * self.each()
+    }
+
+    pub fn fits(&self, seat: usize, tokens: usize) -> bool {
+        self.needs(seat, tokens) + SPARE <= self.limit
+    }
+
+    pub fn holds(&self, seat: usize, tokens: usize) -> Result<()> {
+        let (needed, most) = (self.needs(seat, tokens), self.gpu.most());
+        ensure!(needed <= most, "this conversation of {tokens} tokens needs {:.1} GB and this Mac's GPU can use {:.1} GB", needed as f64 / 1e9, most as f64 / 1e9);
+        Ok(())
     }
 
     fn running(&self) -> Vec<Buffer> {
@@ -1423,24 +1561,34 @@ impl Model {
             .collect()
     }
 
+    fn parts(&self, at: usize) -> Vec<(Buffer, usize)> {
+        let (ratio, index) = (self.config.index_ratio, self.config.index_width * FLOAT);
+        let mut parts: Vec<(Buffer, usize)> = self.running().into_iter().map(|b| { let size = b.size(); (b, size) }).collect();
+        for layer in &self.layers {
+            if let Mixer::Attention(a) = &layer.mixer {
+                parts.push((a.index_keys.at(at / ratio * ratio % RING * index), ratio * index));
+            }
+        }
+        parts.extend(self.draft.iter().flat_map(|d| d.recent(at)));
+        parts
+    }
+
     fn make_room(&mut self, tokens: usize) -> Result<()> {
         if tokens <= self.room {
             return Ok(());
         }
-        let room = tokens.max(self.room * 3 / 2).next_multiple_of(ROOM).min(self.context.max(tokens));
+        self.holds(self.seat, tokens)?;
+        let room = self.wider(self.room, tokens);
         let held = self.tokens.len();
         let (cached, index) = (self.config.key_heads * self.config.head_width * 2, self.config.index_width * FLOAT);
         let ratio = self.config.index_ratio;
         for layer in &mut self.layers {
             if let Mixer::Attention(a) = &mut layer.mixer {
-                for (buffer, each) in [(&mut a.keys, cached), (&mut a.values, cached), (&mut a.index_keys, index)] {
+                for (buffer, each) in [(&mut a.keys, cached), (&mut a.values, cached)] {
                     self.gpu.grow(buffer, held * each, room * each)?;
                 }
-                self.gpu.grow(&mut a.index_blocks, held / ratio * index, room.div_ceil(ratio) * index)?;
+                self.gpu.grow(&mut a.index_blocks, held.div_ceil(ratio) * index, room.div_ceil(ratio) * index)?;
             }
-        }
-        if let Some(draft) = &mut self.draft {
-            draft.make_room(&self.gpu, held, room)?;
         }
         self.room = room;
         Ok(())
@@ -1452,10 +1600,9 @@ impl Model {
         let mut grown = Vec::new();
         for layer in &self.layers {
             if let Mixer::Attention(a) = &layer.mixer {
-                grown.extend([(a.keys.clone(), cached), (a.values.clone(), cached), (a.index_keys.clone(), index)]);
+                grown.extend([(a.keys.clone(), cached), (a.values.clone(), cached), (a.index_blocks.clone(), index / self.config.index_ratio)]);
             }
         }
-        grown.extend(self.draft.iter().flat_map(Draft::grown));
         grown
     }
 
@@ -1468,14 +1615,17 @@ impl Model {
         if self.marks.len() == MARKS {
             self.marks.remove(1);
         }
-        let parts = self.running().iter().map(|b| b.bytes(b.size()).to_vec()).collect();
+        let parts = self.parts(at).iter().map(|(b, size)| b.bytes(*size).to_vec()).collect();
         self.marks.push(Mark { at, parts });
     }
 
     fn return_to(&mut self, mark: usize) {
         self.marks.truncate(mark + 1);
+        if let Some(draft) = &mut self.draft {
+            draft.base = draft.first(self.marks[mark].at);
+        }
         let mark = &self.marks[mark];
-        for (buffer, part) in self.running().iter().zip(&mark.parts) {
+        for ((buffer, _), part) in self.parts(mark.at).iter().zip(&mark.parts) {
             buffer.write(part);
         }
         self.tokens.truncate(mark.at);
@@ -1507,12 +1657,14 @@ impl Model {
         }
         if let Some(stored) = stored {
             self.make_room(stored.tokens.len())?;
-            let sizes: Vec<usize> = self.running().iter().map(Buffer::size).collect();
+            if let Some(draft) = &mut self.draft {
+                draft.base = draft.first(stored.tokens.len());
+            }
+            let sizes: Vec<usize> = self.parts(stored.tokens.len()).iter().map(|(_, size)| *size).collect();
             let mark = stored.load(&sizes, &self.grown())?;
             self.tokens.clone_from(&stored.tokens);
             self.places = self.place_all(&stored.tokens);
             self.marks = vec![mark];
-            self.rebuild_index()?;
             self.return_to(0);
         } else if let Some(near) = near {
             self.return_to(near);
@@ -1522,23 +1674,13 @@ impl Model {
         Ok(self.tokens.len())
     }
 
-    fn rebuild_index(&mut self) -> Result<()> {
-        let blocks = self.tokens.len() / self.config.index_ratio;
-        let mut pass = self.gpu.pass()?;
-        let places = pass.gpu.scratch("block_places", blocks * 3 * FLOAT)?;
-        places.write(&block_places(&self.places, self.config.index_ratio, 0..blocks));
-        for layer in &self.layers {
-            if let Mixer::Attention(a) = &layer.mixer {
-                pool(&mut pass, &self.config, a, &places, 0, blocks)?;
-            }
-        }
-        pass.finish()
-    }
-
     pub fn reset(&mut self) {
         self.gpu.rest();
         self.marks.clear();
         self.held = 0;
+        if let Some(draft) = &mut self.draft {
+            draft.base = 0;
+        }
         self.clear_state();
         self.tokens.clear();
         self.places.clear();
@@ -1654,6 +1796,11 @@ impl Model {
         self.make_room(tokens.min(self.context))
     }
 
+    pub fn is_short(&self, seat: usize) -> bool {
+        let room = if seat == self.seat { self.room } else { self.parked[seat].as_ref().map_or(0, |s| s.room) };
+        self.length(seat) + 2 * CHECKED > room && room < self.context
+    }
+
     pub fn room(&self) -> usize {
         self.room
     }
@@ -1726,6 +1873,12 @@ impl Model {
             return Ok(Vec::new());
         }
         self.make_room(past + rows)?;
+        if self.draft.as_ref().is_some_and(|d| d.is_full(past + rows)) {
+            self.gpu.wait()?;
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.make_room(past, past + rows);
+        }
         let c = &self.config;
         let draft = self.draft.as_ref().context("there is no draft model")?;
         let mut start = vec![0.0f32; rows * c.hidden];
@@ -1802,6 +1955,9 @@ impl Model {
         ensure!(tokens.iter().all(|t| if t & PICTURED == 0 { (*t as usize) < self.config.vocabulary } else { self.pictures.contains_key(t) }),
             "a token is outside the vocabulary");
         self.make_room(past + tokens.len().max(CHECKED))?;
+        if let Some(draft) = &mut self.draft {
+            draft.make_room(past, past + tokens.len().max(CHECKED));
+        }
         for token in tokens {
             let before = self.places.len().checked_sub(1).map(|at| (if at < past { self.tokens[at] } else { tokens[at - past] }, self.places[at]));
             let place = self.place(before, *token);
@@ -1821,7 +1977,7 @@ impl Model {
         if rows < SORTED_FROM {
             let picked = rows * self.config.picks;
             for (i, expert) in chosen.read::<u32>(self.layers.len() * picked).into_iter().enumerate() {
-                self.usage[i / picked * self.config.experts + expert as usize] += 1;
+                self.usage[self.layers[i / picked].at * self.config.experts + expert as usize] += 1;
             }
         }
         self.tokens.extend_from_slice(tokens);

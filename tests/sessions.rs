@@ -76,3 +76,36 @@ fn a_stopped_conversation_can_be_asked_again() {
     check(&mut again, &tokens[..290], &wanted, 270);
     std::fs::remove_dir_all(shelf).unwrap();
 }
+
+fn far(found: &[f32], wanted: &[f32]) -> f32 {
+    found.iter().zip(wanted).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_long_conversation_goes_back_and_comes_back_exact() {
+    let base = std::env::temp_dir().join(format!("cogy-long-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    for name in ["model.safetensors", "generation_config.json", "tokenizer.json", "chat_template.jinja"] {
+        std::fs::copy(folder().join(name), base.join(name)).unwrap();
+    }
+    let config = std::fs::read_to_string(folder().join("config.json")).unwrap();
+    std::fs::write(base.join("config.json"), config.replace("\"max_position_embeddings\": 4096", "\"max_position_embeddings\": 65536")).unwrap();
+    let options = Options { context: 65536, sessions: Some(Sessions { folder: base.join("shelf"), space: 2_000_000_000 }), ..Options::default() };
+    let tokens: Vec<u32> = (0..50003u32).map(|i| (i * 7 + i / 11 + i * i % 13) % 100 + 1).collect();
+    let mut model = Model::open(&base, &options).unwrap();
+    model.feed(&tokens[..16381]).unwrap();
+    model.mark();
+    model.feed(&tokens[16381..40000]).unwrap();
+    let wanted = model.feed(&tokens[40000..40007]).unwrap();
+    assert!(model.room() >= 40007);
+    assert_eq!(model.resume(&tokens[..16390]).unwrap(), 16381);
+    model.feed(&tokens[16381..40000]).unwrap();
+    assert!(far(&model.feed(&tokens[40000..40007]).unwrap(), &wanted) < 1e-3);
+    model.mark();
+    let wanted = model.feed(&tokens[40007..]).unwrap();
+    model.leave(0).unwrap();
+    assert_eq!((model.length(0), model.room()), (0, 32768));
+    assert_eq!(model.resume(&tokens).unwrap(), 40007);
+    assert!(far(&model.feed(&tokens[40007..]).unwrap(), &wanted) < 1e-3);
+    std::fs::remove_dir_all(base).unwrap();
+}

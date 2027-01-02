@@ -92,9 +92,9 @@ fn copied(weights: &Weights, name: String, from: &Entry) -> Result<Copied> {
 }
 
 pub fn convert(original: &Path, out: &Path, bits: Bits, mut said: impl FnMut(usize, usize)) -> Result<()> {
-    ensure!(matches!(bits.experts, 2 | 3 | 4 | 6 | 8), "experts can be packed at 2, 3, 4, 6 or 8 bits");
+    ensure!(matches!(bits.experts, 2 | 3 | 4 | 5 | 6 | 8), "experts can be packed at 2, 3, 4, 5, 6 or 8 bits");
     let others = bits.others.context("say how many bits the other layers take")?;
-    ensure!(matches!(others, 2 | 3 | 4 | 6 | 8), "the other layers can be packed at 2, 3, 4, 6 or 8 bits");
+    ensure!(matches!(others, 2 | 3 | 4 | 5 | 6 | 8), "the other layers can be packed at 2, 3, 4, 5, 6 or 8 bits");
     ensure!(!out.exists(), "{} is already there", out.display());
     Config::open(original)?;
     let weights = Weights::open(original)?;

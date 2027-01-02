@@ -220,7 +220,7 @@ fn split(rows: usize) -> usize {
 
 pub fn pack(folder: &Path, original: Option<&Path>, out: &Path, bits: Bits, mut said: impl FnMut(usize, usize)) -> Result<()> {
     ensure!(matches!(bits.experts, 2 | 3 | 4), "experts can be packed at 2, 3 or 4 bits");
-    ensure!(bits.others.is_none_or(|b| matches!(b, 2 | 3 | 4 | 6 | 8)), "the other layers can be packed at 2, 3, 4, 6 or 8 bits");
+    ensure!(bits.others.is_none_or(|b| matches!(b, 2 | 3 | 4 | 5 | 6 | 8)), "the other layers can be packed at 2, 3, 4, 5, 6 or 8 bits");
     ensure!(!out.exists(), "{} is already there", out.display());
     let config = Config::open(folder)?;
     let weights = Weights::open(folder)?;

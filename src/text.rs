@@ -24,6 +24,13 @@ pub struct Text {
     pub call_close: u32,
 }
 
+impl Text {
+    pub fn message_of(&self, tokens: &[u32]) -> Option<usize> {
+        let start = self.controls.iter().find(|(name, _)| name == "<|im_start|>")?.1;
+        tokens.iter().filter(|token| **token == start).count().checked_sub(1)
+    }
+}
+
 pub fn pictures(messages: &[Value]) -> Result<Vec<&str>> {
     let mut found = Vec::new();
     for part in messages.iter().filter_map(|m| m["content"].as_array()).flatten() {

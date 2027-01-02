@@ -164,6 +164,7 @@ struct Engine {
     waiting: VecDeque<Waiting>,
     used: Vec<usize>,
     clock: usize,
+    replaced: Option<(usize, usize)>,
 }
 
 struct Waiting {
@@ -210,7 +211,7 @@ impl Engine {
         let profiles = options.profiles.as_deref().map(Profiles::open).transpose()?;
         let model = Model::open(folder, options)?;
         let used = vec![0; model.slots()];
-        Ok((Self { stopping, model, text: Arc::new(text), answered: 0, speeds: [0.0; 2], profiles, profile: None, active: Vec::new(), waiting: VecDeque::new(), used, clock: 0 }, Loaded { context: options.context, sampling, profiles: options.profiles.is_some(), slots: options.slots }))
+        Ok((Self { stopping, model, text: Arc::new(text), answered: 0, speeds: [0.0; 2], profiles, profile: None, active: Vec::new(), waiting: VecDeque::new(), used, clock: 0, replaced: None }, Loaded { context: options.context, sampling, profiles: options.profiles.is_some(), slots: options.slots }))
     }
 
     fn status(&self) -> Status {
@@ -337,21 +338,30 @@ impl Engine {
     }
 
     fn choose(&mut self, prompt: &[u32]) -> Option<usize> {
+        self.replaced = None;
         let idle: Vec<usize> = (0..self.model.slots()).filter(|seat| !self.is_busy(*seat)).collect();
         let best = idle.iter().copied().max_by_key(|seat| self.model.reach(*seat, prompt))?;
         let reach = self.model.reach(best, prompt);
         let empty = idle.iter().copied().filter(|seat| self.model.length(*seat) == 0).min_by_key(|seat| !self.model.is_open(*seat));
         let oldest = idle.iter().copied().min_by_key(|seat| self.used[*seat])?;
-        let seat = if reach > 0 && reach * 2 >= self.model.length(best) { best } else { empty.unwrap_or(oldest) };
+        let seat = if reach > 0 && reach * 2 >= self.model.length(best) {
+            best
+        } else if let Some((old, at)) = idle.iter().find_map(|seat| Some((*seat, self.model.changed_at(*seat, prompt)?))) {
+            self.replaced = Some((old, at));
+            old
+        } else {
+            empty.unwrap_or(oldest)
+        };
         let wanted = (prompt.len() + ANSWER_ROOM).min(self.model.context());
         (self.clear_for(seat, wanted) || self.active.is_empty()).then_some(seat)
     }
 
     fn clear_for(&mut self, seat: usize, tokens: usize) -> bool {
         while !self.model.fits(seat, tokens) {
-            let idle = (0..self.model.slots()).filter(|other| *other != seat && *other != self.model.seat() && !self.is_busy(*other) && self.model.is_open(*other));
+            let idle = (0..self.model.slots()).filter(|other| *other != seat && !self.is_busy(*other) && self.model.is_open(*other));
             let Some(oldest) = idle.min_by_key(|other| self.used[*other]) else { return false };
-            if let Err(error) = self.model.leave(oldest) {
+            let left = if oldest == self.model.seat() { self.model.sit(seat) } else { Ok(()) };
+            if let Err(error) = left.and_then(|_| self.model.leave(oldest)) {
                 eprintln!("a conversation could not be saved: {error:#}");
             }
         }
@@ -366,6 +376,11 @@ impl Engine {
         let ready = catch_unwind(AssertUnwindSafe(|| -> Result<usize> {
             self.change_profile(job.profile.as_deref())?;
             self.model.sit(seat)?;
+            if let Some((old, at)) = self.replaced.take().filter(|(old, _)| *old == seat) {
+                let message = self.text.message_of(&tokens[..at]).map_or(String::new(), |n| format!(", in message {}", n + 1));
+                println!("read again: this conversation changed at token {at} of {}{message}", self.model.length(old));
+                self.model.reset();
+            }
             let cached = self.model.resume(&tokens)?;
             self.model.reserve(tokens.len() + 1)?;
             Ok(cached)
@@ -375,7 +390,9 @@ impl Engine {
         match ready {
             Ok(Ok(cached)) => self.active.push(Running { seat, job, prompt: tokens, thinking, cached, read: 0, began, reading: 0.0, writing: None, guessed: 0, accepted: 0, before, finished: None }),
             Ok(Err(error)) => {
-                self.model.reset();
+                if let Err(other) = self.model.give_up() {
+                    eprintln!("a conversation could not be saved: {other:#}");
+                }
                 drop(events.send(Event::Failed(format!("{error:#}"))));
             }
             Err(_) => {
@@ -389,6 +406,10 @@ impl Engine {
         let mut running = self.active.remove(at);
         let events = running.job.events.clone();
         let steps = self.model.steps();
+        if self.model.is_short(running.seat) {
+            let wanted = (self.model.length(running.seat) + ANSWER_ROOM).min(self.model.context());
+            self.clear_for(running.seat, wanted);
+        }
         let taken = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
             self.model.sit(running.seat)?;
             if running.writing.is_some() { self.write(&mut running) } else { self.read(&mut running) }
@@ -402,7 +423,9 @@ impl Engine {
             Ok(Ok(true)) => self.active.insert(at, running),
             Ok(Ok(false)) => self.close(running),
             Ok(Err(error)) => {
-                self.model.reset();
+                if let Err(other) = self.model.give_up() {
+                    eprintln!("a conversation could not be saved: {other:#}");
+                }
                 drop(events.send(Event::Failed(format!("{error:#}"))));
             }
             Err(_) => {
@@ -575,5 +598,21 @@ mod tests {
         assert_eq!(engine.choose(&talks[3]), Some(0));
         engine.used[0] = 4;
         assert_eq!(engine.choose(&talks[3]), Some(1));
+    }
+    #[test]
+    fn a_conversation_changed_at_its_start_takes_its_old_seat() {
+        let folder = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny"));
+        let options = Options { context: 1200, slots: 3, ..Options::default() };
+        let (mut engine, _) = Engine::open(folder, &options, Arc::default()).unwrap();
+        let talk: Vec<u32> = (0..700u32).map(|i| (i * i + i / 7) % 119 + 1).collect();
+        engine.choose(&talk);
+        engine.model.feed(&talk).unwrap();
+        engine.model.mark();
+        let changed = [&talk[..9], &[3, 1, 4], &talk[9..], &[5, 6]].concat();
+        assert_eq!(engine.choose(&changed), Some(0));
+        assert_eq!(engine.replaced, Some((0, 9)));
+        let other: Vec<u32> = (0..700u32).map(|i| (i * 13 + i / 5) % 117 + 1).collect();
+        assert_eq!(engine.choose(&other), Some(1));
+        assert_eq!(engine.replaced, None);
     }
 }

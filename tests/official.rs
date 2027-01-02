@@ -23,7 +23,7 @@ fn the_official_model_converts_and_matches_full_precision() {
     let file = Weights::open_file(&original().join("expected.safetensors")).unwrap();
     let tokens: Vec<u32> = file.bytes(file.entry("tokens").unwrap()).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
     let wanted = file.floats("logits").unwrap();
-    let gaps = [8, 4, 2].map(|bits| {
+    let gaps = [8, 5, 4, 2].map(|bits| {
         let folder = made(bits);
         let mut model = Model::open(&folder, &Options { context: 200, ..Options::default() }).unwrap();
         assert_eq!(model.config.stops, [126, 127]);
@@ -34,7 +34,7 @@ fn the_official_model_converts_and_matches_full_precision() {
         std::fs::remove_dir_all(folder).unwrap();
         found.iter().zip(&wanted).map(|(a, b)| (a - b).abs()).sum::<f32>() / wanted.len() as f32
     });
-    println!("average gap to full precision at 8, 4 and 2 bits: {gaps:?}");
-    assert!(gaps[0] < gaps[1] && gaps[1] < gaps[2], "{gaps:?}");
-    assert!(gaps[0] < gaps[1] / 2.0, "{gaps:?}");
+    println!("average gap to full precision at 8, 5, 4 and 2 bits: {gaps:?}");
+    assert!(gaps.is_sorted_by(|a, b| a < b), "{gaps:?}");
+    assert!(gaps[0] < gaps[2] / 2.0, "{gaps:?}");
 }
