@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use tokenizers::DecodeStream;
@@ -18,11 +20,11 @@ enum Mode {
     Calling(Vec<u32>),
 }
 
-pub struct Answer<'a> {
-    text: &'a Text,
-    tools: &'a [Value],
+pub struct Answer {
+    text: Arc<Text>,
+    tools: Vec<Value>,
     stream: DecodeStream,
-    stops: Stops<'a>,
+    stops: Stops,
     mode: Mode,
     called: bool,
 }
@@ -32,10 +34,10 @@ pub struct Read {
     pub stopped: bool,
 }
 
-impl<'a> Answer<'a> {
-    pub fn new(text: &'a Text, tools: &'a [Value], stops: &'a [String], thinking: bool) -> Self {
+impl Answer {
+    pub fn new(text: Arc<Text>, tools: Vec<Value>, stops: Vec<String>, thinking: bool) -> Self {
         let mode = if thinking { Mode::Thinking } else { Mode::Writing };
-        Self { text, tools, stream: text.stream(), stops: Stops::new(stops), mode, called: false }
+        Self { stream: text.stream(), text, tools, stops: Stops::new(stops), mode, called: false }
     }
 
     pub fn called(&self) -> bool {
@@ -68,7 +70,7 @@ impl<'a> Answer<'a> {
                 parts.extend(Some(shown).filter(|p| !p.is_empty() && !blank).map(Part::Content));
             }
             Mode::Calling(body) if token == self.text.call_close => {
-                let call = tools::read(&self.text.decode(body)?, self.tools)?;
+                let call = tools::read(&self.text.decode(body)?, &self.tools)?;
                 parts.push(Part::Tool(call));
                 self.called = true;
                 self.mode = Mode::Writing;
@@ -79,7 +81,7 @@ impl<'a> Answer<'a> {
         Ok(Read { parts, stopped })
     }
 
-    pub fn finish(mut self) -> Option<Part> {
+    pub fn finish(&mut self) -> Option<Part> {
         Some(self.stops.rest()).filter(|p| !p.is_empty()).map(Part::Content)
     }
 
@@ -88,13 +90,13 @@ impl<'a> Answer<'a> {
     }
 }
 
-struct Stops<'a> {
-    stops: &'a [String],
+struct Stops {
+    stops: Vec<String>,
     held: String,
 }
 
-impl<'a> Stops<'a> {
-    fn new(stops: &'a [String]) -> Self {
+impl Stops {
+    fn new(stops: Vec<String>) -> Self {
         Self { stops, held: String::new() }
     }
 
@@ -122,8 +124,7 @@ mod tests {
 
     #[test]
     fn a_stop_split_over_pieces_is_found_and_never_shown() {
-        let stops = ["END".to_string()];
-        let mut found = Stops::new(&stops);
+        let mut found = Stops::new(vec!["END".to_string()]);
         assert_eq!(found.push("one E"), ("one ".into(), false));
         assert_eq!(found.push("N"), ("".into(), false));
         assert_eq!(found.push("D two"), ("".into(), true));
@@ -132,19 +133,18 @@ mod tests {
 
     #[test]
     fn text_that_only_looks_like_a_stop_is_shown() {
-        let stops = ["END".to_string()];
-        let mut found = Stops::new(&stops);
+        let mut found = Stops::new(vec!["END".to_string()]);
         assert_eq!(found.push("EN"), ("".into(), false));
         assert_eq!(found.push("TER E"), ("ENTER ".into(), false));
         assert_eq!(found.rest(), "E");
     }
 
-    fn text() -> Text {
-        Text::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny").as_ref()).unwrap()
+    fn text() -> Arc<Text> {
+        Arc::new(Text::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny").as_ref()).unwrap())
     }
 
-    fn run(text: &Text, tools: &[Value], written: &str, thinking: bool) -> Result<(Vec<Part>, bool)> {
-        let mut answer = Answer::new(text, tools, &[], thinking);
+    fn run(text: &Arc<Text>, tools: &[Value], written: &str, thinking: bool) -> Result<(Vec<Part>, bool)> {
+        let mut answer = Answer::new(text.clone(), tools.to_vec(), Vec::new(), thinking);
         let mut parts = Vec::new();
         for token in text.encode_controls(written)? {
             parts.extend(answer.push(token)?.parts);

@@ -138,13 +138,17 @@ async fn status(State(service): State<Arc<Service>>) -> Json<Value> {
     let steps = |s: Steps| json!({"steps": s.taken, "guessed": s.guessed, "accepted": s.accepted});
     Json(json!({
         "status": if status.busy { "busy" } else { "idle" },
+        "version": env!("CARGO_PKG_VERSION"),
         "model": service.name,
         "context": service.worker.loaded.context,
         "conversation_tokens": status.held,
         "answered": status.answered,
+        "slots": {"count": service.worker.loaded.slots, "busy": status.active, "waiting": status.waiting},
+        "memory": {"used": status.memory[0], "most": status.memory[1]},
         "last": {"prompt_tokens_per_second": status.reading, "tokens_per_second": status.writing},
         "drafted": steps(status.steps[0]),
         "copied": steps(status.steps[1]),
+        "neural": status.neural.map(|n| json!({"reads": n.reads, "tokens": n.tokens, "seconds": n.seconds})),
         "experts": status.traffic.map(|t| json!({"kept": t.kept, "read": t.read, "streamed": t.streamed})),
     }))
 }

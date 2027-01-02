@@ -32,13 +32,14 @@ The model is [Cogy-Qwen4-35B-A3B](https://huggingface.co/CogniTechSystemsLTD/Cog
 
 ## Speed
 
-One coding session on an M2 Ultra (60-core GPU, 64 GB): 300 replies, 16K to 261K tokens of context, Cogy-Qwen4-35B-A3B 4-bit, `--draft` and `--neural` on.
+One coding session on an M2 Ultra (60-core GPU, 64 GB): 136 replies, 13K to 248K tokens of context, Cogy-Qwen4-35B-A3B 4-bit, `--draft` and `--neural` on.
 
 | | |
 |---|---|
-| Decode, average over 262,923 tokens | 95.4 tok/s |
-| Decode, one 11,888-token reply at 166K context | 122.6 tok/s |
-| Prefill, 84,607 tokens (a different chat) | 1,317 tok/s |
+| Decode, average over 103,305 tokens | 103.9 tok/s |
+| Decode, average of the 37 replies above 200K context | 96.6 tok/s |
+| Decode, one 9,030-token reply at 151K context | 175.4 tok/s |
+| Prefill, 110,623 tokens (a different chat) | 1,545 tok/s |
 
 Speed varies with the text and drops when the Mac is short of memory.
 
@@ -52,6 +53,7 @@ Speed varies with the text and drops when the Mac is short of memory.
 | `--host <address>` `--port <port>` | Where it listens |
 | `--draft <folder>` | [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), for faster decode |
 | `--neural <folder>` | Neural Engine files, for faster prefill |
+| `--slots <number>` | Conversations kept in memory and answered in turns, 1 to 16. Default 1. Not with `--profiles` |
 | `--sessions <folder>` `--session-space <GB>` | Keeps conversations on the SSD across restarts. The files contain the conversations |
 | `--expert-memory <GB>` | Keeps only this much of the experts in RAM and reads the rest from the SSD. Slower. Not with `--neural` |
 | `--packed <file>` | Smaller weights made by `pack` |
@@ -88,7 +90,7 @@ cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4
 | `POST /v1/chat/completions` | Chat, whole or streamed, with tools and pictures |
 | `GET /v1/models` | The model |
 | `GET /health` | Loaded or not |
-| `GET /status` | Busy or idle, last speeds |
+| `GET /status` | Version, busy or idle, slots, memory, last speeds, what the draft model and the Neural Engine did |
 
 - Pictures are sent as `data:` URLs. Links are refused.
 - `tool_choice` can be `auto` or `none`.
@@ -106,9 +108,8 @@ cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4
 
 - Tested on one Mac, an M2 Ultra with 64 GB.
 - The 4-bit model uses about 22 GB for weights. The engine used another 5 to 13 GB in our sessions, and a conversation takes about 32 MB per 1,000 tokens.
-- One request at a time. Others wait.
+- Conversations answered at the same time share the speed. Requests beyond `--slots` wait.
 - Qwen4 mixture-of-experts models only.
-- Conversations with pictures are not saved by `--sessions`.
 - Short follow-ups in very long conversations take one to two seconds to read.
 - Weights use the same packing as MLX.
 

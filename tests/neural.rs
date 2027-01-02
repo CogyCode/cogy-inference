@@ -35,6 +35,8 @@ fn reading_on_the_neural_engine_matches_the_gpu() {
         assert_eq!(plain.tokens(), both.tokens());
     }
     assert!(gaps[..2].iter().all(|gap| *gap < 0.05), "{:?}", &gaps[..2]);
+    assert!(plain.neural().is_none());
+    assert_eq!(both.neural().map(|n| (n.reads, n.tokens)), Some((2, 10240)));
     gaps.sort_by(f32::total_cmp);
     assert!(gaps[gaps.len() / 2] < 0.005, "{}", gaps[gaps.len() / 2]);
     std::fs::remove_dir_all(model).unwrap();

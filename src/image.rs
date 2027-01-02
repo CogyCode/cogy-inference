@@ -1,5 +1,4 @@
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
+use std::ffi::c_void;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
@@ -41,7 +40,16 @@ pub fn fit(height: usize, width: usize, unit: usize, least: usize, most: usize) 
     Ok((high, wide))
 }
 
-static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+unsafe extern "C" {
+    fn CC_SHA256(data: *const c_void, length: u32, digest: *mut u8) -> *mut u8;
+}
+
+fn fingerprint(bytes: &[u8]) -> Result<u64> {
+    let length = u32::try_from(bytes.len()).context("the image is too large")?;
+    let mut digest = [0u8; 32];
+    unsafe { CC_SHA256(bytes.as_ptr().cast(), length, digest.as_mut_ptr()) };
+    Ok(u64::from_le_bytes(digest[..8].try_into()?))
+}
 
 impl Picture {
     pub fn read(bytes: &[u8], vision: &Vision) -> Result<Self> {
@@ -66,7 +74,7 @@ impl Picture {
                 }
             }
         }
-        Ok(Self { patches, rows, columns, key: KEYS.hash_one(bytes) })
+        Ok(Self { patches, rows, columns, key: fingerprint(bytes)? })
     }
 }
 
@@ -92,6 +100,12 @@ mod tests {
     #[test]
     fn patches_go_by_merged_block() {
         assert_eq!(order(2, 4, 2).collect::<Vec<_>>(), [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3), (1, 2), (1, 3)]);
+    }
+
+    #[test]
+    fn a_picture_keeps_its_fingerprint() {
+        assert_eq!(fingerprint(b"abc").unwrap().to_le_bytes(), [0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea]);
+        assert_ne!(fingerprint(b"abd").unwrap(), fingerprint(b"abc").unwrap());
     }
 
     #[test]

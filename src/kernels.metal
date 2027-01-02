@@ -59,6 +59,22 @@ static inline Eight unpack(device const uchar* at) {
     return Eight{float4((uint4(low) >> steps) & 31), float4((uint4(high) >> steps) & 31)};
 }
 
+constant float4 RAW = BITS == 4 ? float4(16777216.0f, 1048576.0f, 16777216.0f, 1048576.0f) : float4(1.0f);
+
+static inline Eight unpack_raw(device const uchar* at) {
+    if (BITS == 4) {
+        const uint w = *(device const uint*)at, v = w >> 8;
+        const half2 a = as_type<half2>(w & 0x000F000F), b = as_type<half2>(w & 0x00F000F0);
+        const half2 c = as_type<half2>(v & 0x000F000F), d = as_type<half2>(v & 0x00F000F0);
+        return Eight{float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y)};
+    }
+    if (BITS == 8) {
+        device const uint* w = (device const uint*)at;
+        return Eight{float4(as_type<uchar4>(w[0])), float4(as_type<uchar4>(w[1]))};
+    }
+    return unpack(at);
+}
+
 struct Sixteen { float4 a, b, c, d; };
 
 static inline Sixteen unpack_sixteen(device const uchar* at) {
@@ -71,13 +87,7 @@ static inline Sixteen unpack_sixteen(device const uchar* at) {
         return Sixteen{float4((uint4(x) >> uint4(0, 6, 12, 18)) & 63), float4(uint4(x >> 24, x >> 30 | y << 2, y >> 4, y >> 10) & 63),
                        float4(uint4(y >> 16, y >> 22, y >> 28 | z << 4, z >> 2) & 63), float4((uint4(z) >> uint4(8, 14, 20, 26)) & 63)};
     }
-    if (BITS == 4) {
-        const ushort4 v = ushort4(as_type<uchar4>(w[0])), u = ushort4(as_type<uchar4>(w[1]));
-        const ushort4 low = v & 15, high = v >> 4, last = u & 15, top = u >> 4;
-        return Sixteen{float4(low.x, high.x, low.y, high.y), float4(low.z, high.z, low.w, high.w),
-                       float4(last.x, top.x, last.y, top.y), float4(last.z, top.z, last.w, top.w)};
-    }
-    const Eight q = unpack(at), r = unpack(at + BITS);
+    const Eight q = unpack_raw(at), r = unpack_raw(at + BITS);
     return Sixteen{q.a, q.b, r.a, r.b};
 }
 
@@ -109,27 +119,14 @@ kernel void quantized_matmul(
     float total = 0;
     for (uint block = lane; block < inputs / 8; block += LANES) {
         const float4 low = four(in + block * 8), high = four(in + block * 8 + 4);
-        const Eight q = unpack(packed + block * BITS);
+        const Eight q = unpack_raw(packed + block * BITS);
         const uint g = block * 8 / GROUP;
-        total += float(s[g]) * (dot(q.a, low) + dot(q.b, high)) + float(b[g]) * (dot(low, 1.0f) + dot(high, 1.0f));
+        total += float(s[g]) * (dot(q.a, low * RAW) + dot(q.b, high * RAW)) + float(b[g]) * (dot(low, 1.0f) + dot(high, 1.0f));
     }
     y[size_t(row) * outputs + out] = finish(simd_sum(total));
 }
 
 constant uint OUTS = 4;
-
-static inline Eight unpack_fast(device const uchar* at) {
-    if (BITS == 4) {
-        const ushort4 v = ushort4(as_type<uchar4>(*(device const uint*)at));
-        const ushort4 low = v & 15, high = v >> 4;
-        return Eight{float4(low.x, high.x, low.y, high.y), float4(low.z, high.z, low.w, high.w)};
-    }
-    if (BITS == 8) {
-        device const uint* w = (device const uint*)at;
-        return Eight{float4(as_type<uchar4>(w[0])), float4(as_type<uchar4>(w[1]))};
-    }
-    return unpack(at);
-}
 
 kernel void quantized_matmul_fours(
     device const uint* weight [[buffer(0)]],
@@ -159,10 +156,11 @@ kernel void quantized_matmul_fours(
     for (uint block = lane; block < inputs / 8; block += LANES) {
         const float4 low = in[block * 2], high = in[block * 2 + 1];
         const float plain = dot(low, 1.0f) + dot(high, 1.0f);
+        const float4 even = low * RAW, odd = high * RAW;
         const uint g = block * 8 / GROUP;
         for (uint o = 0; o < OUTS; ++o) {
-            const Eight q = unpack_fast(packed + o * stride + block * BITS);
-            total[o] += float(s[o * groups + g]) * (dot(q.a, low) + dot(q.b, high)) + float(b[o * groups + g]) * plain;
+            const Eight q = unpack_raw(packed + o * stride + block * BITS);
+            total[o] += float(s[o * groups + g]) * (dot(q.a, even) + dot(q.b, odd)) + float(b[o * groups + g]) * plain;
         }
     }
     total = simd_sum(total);
@@ -193,9 +191,9 @@ kernel void quantized_matmul_parts(
         device const bfloat* b = biases + size_t(out) * (inputs / GROUP);
         for (uint block = part * LANES + lane; block < inputs / 8; block += INPUT_PARTS * LANES) {
             const float4 low = x[block * 2], high = x[block * 2 + 1];
-            const Eight q = unpack_fast(packed + block * BITS);
+            const Eight q = unpack_raw(packed + block * BITS);
             const uint g = block * 8 / GROUP;
-            total += float(s[g]) * (dot(q.a, low) + dot(q.b, high)) + float(b[g]) * (dot(low, 1.0f) + dot(high, 1.0f));
+            total += float(s[g]) * (dot(q.a, low * RAW) + dot(q.b, high * RAW)) + float(b[g]) * (dot(low, 1.0f) + dot(high, 1.0f));
         }
     }
     total = simd_sum(total);
@@ -236,12 +234,13 @@ kernel void expert_units(
     for (uint block = lane; block < inputs / 8; block += LANES) {
         const float4 low = in[block * 2], high = in[block * 2 + 1];
         const float plain = dot(low, 1.0f) + dot(high, 1.0f);
+        const float4 even = low * RAW, odd = high * RAW;
         const uint g = block * 8 / GROUP;
         for (uint o = 0; o < OUTS; ++o) {
             const size_t at = set + o * groups + g;
-            const Eight a = unpack_fast(gates + o * stride + block * BITS), b = unpack_fast(ups + o * stride + block * BITS);
-            gate[o] += float(gate_scales[at]) * (dot(a.a, low) + dot(a.b, high)) + float(gate_biases[at]) * plain;
-            up[o] += float(up_scales[at]) * (dot(b.a, low) + dot(b.b, high)) + float(up_biases[at]) * plain;
+            const Eight a = unpack_raw(gates + o * stride + block * BITS), b = unpack_raw(ups + o * stride + block * BITS);
+            gate[o] += float(gate_scales[at]) * (dot(a.a, even) + dot(a.b, odd)) + float(gate_biases[at]) * plain;
+            up[o] += float(up_scales[at]) * (dot(b.a, even) + dot(b.b, odd)) + float(up_biases[at]) * plain;
         }
     }
     gate = simd_sum(gate);
@@ -271,9 +270,10 @@ kernel void quantized_matmul_rows(
     device const float* in = x + size_t(first) * inputs;
     float total[MOST_ROWS] = {0};
     for (uint block = lane; block < inputs / 8; block += LANES) {
-        const Eight q = unpack(packed + block * BITS);
+        const Eight q = unpack_raw(packed + block * BITS);
         const uint g = block * 8 / GROUP;
-        const float scale = s[g], bias = b[g];
+        const float4 scale = float(s[g]) * RAW;
+        const float bias = b[g];
         const float4 low = q.a * scale + bias, high = q.b * scale + bias;
         for (uint r = 0; r < ROWS; ++r) {
             device const float* v = in + size_t(r) * inputs + block * 8;
@@ -313,7 +313,8 @@ kernel void quantized_matmul_tiles(
     threadgroup float4* mine = (threadgroup float4*)(tile + local * TILE + part * 8);
     simdgroup_float8x8 total = simdgroup_float8x8(0);
     for (uint at = 0; at < inputs; at += TILE) {
-        const float scale = s[at / GROUP], bias = b[at / GROUP];
+        const float4 scale = float(s[at / GROUP]) * RAW;
+        const float bias = b[at / GROUP];
         const uint block = at / 8 + part;
         const Sixteen q = unpack_sixteen(packed + block * BITS);
         mine[0] = q.a * scale + bias;
@@ -332,6 +333,83 @@ kernel void quantized_matmul_tiles(
     simdgroup_store(total, y + size_t(group.y) * 8 * outputs + first, outputs);
 }
 
+struct Packed {
+    device const uchar* weight;
+    device const bfloat* scales;
+    device const bfloat* biases;
+
+    Packed(device const uint* w, device const bfloat* s, device const bfloat* b, size_t out, uint inputs) :
+        weight((device const uchar*)w + out * (inputs * BITS / 8)), scales(s + out * (inputs / GROUP)), biases(b + out * (inputs / GROUP)) {}
+
+    void open(threadgroup float* tile, uint at, uint part) const {
+        if (BITS == 16) {
+            device const bfloat4* from = (device const bfloat4*)(weight + (at + part * 8) * 2);
+            threadgroup float4* mine = (threadgroup float4*)(tile + part * 8);
+            for (uint i = 0; i < 4; ++i) mine[i] = float4(from[i]);
+            return;
+        }
+        const float4 scale = float(scales[at / GROUP]) * RAW;
+        const float bias = biases[at / GROUP];
+        const Sixteen q = unpack_sixteen(weight + (at / 8 + part) * BITS);
+        threadgroup float4* mine = (threadgroup float4*)(tile + part * 8);
+        mine[0] = q.a * scale + bias;
+        mine[1] = q.b * scale + bias;
+        mine[2] = q.c * scale + bias;
+        mine[3] = q.d * scale + bias;
+    }
+};
+
+#define FOUR(DO) DO(0) DO(1) DO(2) DO(3)
+#define LOAD_WEIGHT(c) simdgroup_float8x8 w##c; simdgroup_load(w##c, tile + c * 8 * TILE + k, TILE, ulong2(0), true);
+#define ROW(r) in + r * 8 * size_t(inputs) + at + k, inputs
+#define TO(r, c) y + size_t(row + r * 8) * outputs + first + c * 8, outputs
+
+kernel void quantized_matmul_team(
+    device const uint* weight [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const float* x [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    device const uint* experts [[buffer(5), function_constant(GATHER)]],
+    constant uint* p [[buffer(16)]],
+    threadgroup float* tiles [[threadgroup(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds [[simdgroups_per_threadgroup]])
+{
+    const uint inputs = p[0], outputs = p[1];
+    const uint first = group.x * 32, row = (group.y * simds + simd) * 32;
+    const uint local = simd * 8 + lane / 4, part = lane % 4 * 2;
+    size_t out = first + local;
+    if (GATHER) out += size_t(experts[group.y]) * outputs;
+    const Packed packed(weight, scales, biases, out, inputs);
+    device const float* in = x + size_t(row) * inputs;
+#define TOTALS(r) simdgroup_float8x8 a##r(0), b##r(0), c##r(0), d##r(0);
+    FOUR(TOTALS)
+    for (uint at = 0; at < inputs; at += TILE) {
+        threadgroup float* tile = tiles + at / TILE % 2 * 32 * TILE;
+        packed.open(tile + local * TILE, at, part);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < TILE; k += 8) {
+            FOUR(LOAD_WEIGHT)
+            simdgroup_float8x8 v;
+#define ADD(r) \
+            simdgroup_load(v, ROW(r)); \
+            simdgroup_multiply_accumulate(a##r, v, w0, a##r); \
+            simdgroup_multiply_accumulate(b##r, v, w1, b##r); \
+            simdgroup_multiply_accumulate(c##r, v, w2, c##r); \
+            simdgroup_multiply_accumulate(d##r, v, w3, d##r);
+            FOUR(ADD)
+#undef ADD
+        }
+    }
+#define STORE(r) simdgroup_store(a##r, TO(r, 0)); simdgroup_store(b##r, TO(r, 1)); simdgroup_store(c##r, TO(r, 2)); simdgroup_store(d##r, TO(r, 3));
+    FOUR(STORE)
+#undef STORE
+#undef TOTALS
+}
+
 kernel void quantized_matmul_wide(
     device const uint* weight [[buffer(0)]],
     device const bfloat* scales [[buffer(1)]],
@@ -347,40 +425,92 @@ kernel void quantized_matmul_wide(
     uint simds [[simdgroups_per_threadgroup]])
 {
     const uint inputs = p[0], outputs = p[1];
-    const uint first = (group.x * simds + simd) * 8;
+    const uint first = (group.x * simds + simd) * 16, row = group.y * 32;
     if (first >= outputs) return;
     const uint local = lane / 4, part = lane % 4 * 2;
     size_t out = first + local;
     if (GATHER) out += size_t(experts[group.y]) * outputs;
-    device const uchar* packed = (device const uchar*)(weight + out * (inputs * BITS / 32));
-    device const bfloat* s = scales + out * (inputs / GROUP);
-    device const bfloat* b = biases + out * (inputs / GROUP);
-    device const float* in = x + size_t(group.y) * 32 * inputs;
-    threadgroup float* tile = tiles + simd * 8 * TILE;
-    threadgroup float4* mine = (threadgroup float4*)(tile + local * TILE + part * 8);
-    simdgroup_float8x8 total[4];
-    for (uint r = 0; r < 4; ++r) total[r] = simdgroup_float8x8(0);
+    const Packed packed(weight, scales, biases, out, inputs), later(weight, scales, biases, out + 8, inputs);
+    device const float* in = x + size_t(row) * inputs;
+    threadgroup float* tile = tiles + simd * 16 * TILE;
+#define TOTALS(r) simdgroup_float8x8 a##r(0), b##r(0);
+    FOUR(TOTALS)
     for (uint at = 0; at < inputs; at += TILE) {
-        const float scale = s[at / GROUP], bias = b[at / GROUP];
-        const uint block = at / 8 + part;
-        const Sixteen q = unpack_sixteen(packed + block * BITS);
-        mine[0] = q.a * scale + bias;
-        mine[1] = q.b * scale + bias;
-        mine[2] = q.c * scale + bias;
-        mine[3] = q.d * scale + bias;
+        packed.open(tile + local * TILE, at, part);
+        later.open(tile + (local + 8) * TILE, at, part);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint k = 0; k < TILE; k += 8) {
-            simdgroup_float8x8 w;
-            simdgroup_load(w, tile + k, TILE, ulong2(0), true);
-            for (uint r = 0; r < 4; ++r) {
-                simdgroup_float8x8 v;
-                simdgroup_load(v, in + size_t(r) * 8 * inputs + at + k, inputs);
-                simdgroup_multiply_accumulate(total[r], v, w, total[r]);
-            }
+            LOAD_WEIGHT(0)
+            LOAD_WEIGHT(1)
+            simdgroup_float8x8 v;
+#define ADD(r) \
+            simdgroup_load(v, ROW(r)); \
+            simdgroup_multiply_accumulate(a##r, v, w0, a##r); \
+            simdgroup_multiply_accumulate(b##r, v, w1, b##r);
+            FOUR(ADD)
+#undef ADD
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint r = 0; r < 4; ++r) simdgroup_store(total[r], y + (size_t(group.y) * 4 + r) * 8 * outputs + first, outputs);
+#define STORE(r) simdgroup_store(a##r, TO(r, 0)); simdgroup_store(b##r, TO(r, 1));
+    FOUR(STORE)
+#undef STORE
+#undef TOTALS
+}
+
+kernel void quantized_matmul_shares(
+    device const uint* weight [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const float* x [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    device const uint* experts [[buffer(5), function_constant(GATHER)]],
+    constant uint* p [[buffer(16)]],
+    threadgroup float* tiles [[threadgroup(0)]],
+    threadgroup float* sums [[threadgroup(1)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds [[simdgroups_per_threadgroup]])
+{
+    const uint inputs = p[0], outputs = p[1];
+    const uint first = group.x * 16, row = group.y * 32;
+    const uint local = lane / 4, part = lane % 4 * 2;
+    size_t out = first + local;
+    if (GATHER) out += size_t(experts[group.y]) * outputs;
+    const Packed packed(weight, scales, biases, out, inputs), later(weight, scales, biases, out + 8, inputs);
+    device const float* in = x + size_t(row) * inputs;
+    threadgroup float* tile = tiles + simd * 16 * TILE;
+#define TOTALS(r) simdgroup_float8x8 a##r(0), b##r(0);
+    FOUR(TOTALS)
+    for (uint at = simd * TILE; at < inputs; at += simds * TILE) {
+        packed.open(tile + local * TILE, at, part);
+        later.open(tile + (local + 8) * TILE, at, part);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < TILE; k += 8) {
+            LOAD_WEIGHT(0)
+            LOAD_WEIGHT(1)
+            simdgroup_float8x8 v;
+#define ADD(r) \
+            simdgroup_load(v, ROW(r)); \
+            simdgroup_multiply_accumulate(a##r, v, w0, a##r); \
+            simdgroup_multiply_accumulate(b##r, v, w1, b##r);
+            FOUR(ADD)
+#undef ADD
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sum = sums + simd * 512;
+#define STORE(r) simdgroup_store(a##r, sum + r * 128, 16); simdgroup_store(b##r, sum + r * 128 + 8, 16);
+    FOUR(STORE)
+#undef STORE
+#undef TOTALS
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = simd * LANES + lane; i < 512; i += simds * LANES) {
+        float total = 0;
+        for (uint other = 0; other < simds; ++other) total += sums[other * 512 + i];
+        y[size_t(row + i / 16) * outputs + first + i % 16] = total;
+    }
 }
 
 kernel void quantized_matmul_split(
@@ -409,7 +539,8 @@ kernel void quantized_matmul_split(
     threadgroup float4* mine = (threadgroup float4*)(tile + local * TILE + part * 8);
     simdgroup_float8x8 total = simdgroup_float8x8(0);
     for (uint at = simd * TILE; at < inputs; at += simds * TILE) {
-        const float scale = s[at / GROUP], bias = b[at / GROUP];
+        const float4 scale = float(s[at / GROUP]) * RAW;
+        const float bias = b[at / GROUP];
         const uint block = at / 8 + part;
         const Sixteen q = unpack_sixteen(packed + block * BITS);
         mine[0] = q.a * scale + bias;
@@ -529,9 +660,10 @@ kernel void hyper_blend(
         device const bfloat* b = biases + out * (inputs / GROUP);
         float total[MOST_ROWS] = {0};
         for (uint block = lane; block < inputs / 8; block += LANES) {
-            const Eight q = unpack_fast(packed + block * BITS);
+            const Eight q = unpack_raw(packed + block * BITS);
             const uint g = block * 8 / GROUP;
-            const float scale = s[g], bias = b[g];
+            const float4 scale = float(s[g]) * RAW;
+            const float bias = b[g];
             const float4 a = q.a * scale + bias, c = q.b * scale + bias;
             for (uint r = 0; r < ROWS; ++r) {
                 device const float* v = in + size_t(r) * inputs + block * 8;
@@ -542,6 +674,54 @@ kernel void hyper_blend(
     }
     if (lane != 0) return;
     for (uint r = 0; r < ROWS; ++r) mixed[size_t(first + r) * width + at] = mix[r] / float(streams);
+}
+
+kernel void hyper_blend_tiles(
+    device const uint* weight [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const float* low [[buffer(3)]],
+    device const float* normed [[buffer(4)]],
+    device float* mixed [[buffer(5)]],
+    constant uint* p [[buffer(16)]],
+    threadgroup float* tiles [[threadgroup(0)]],
+    threadgroup float* sums [[threadgroup(1)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds [[simdgroups_per_threadgroup]])
+{
+    const uint inputs = p[0], width = p[1], streams = p[2];
+    const uint stream = simd % streams, first = (group.x * (simds / streams) + simd / streams) * 8;
+    if (first >= width) return;
+    const uint local = lane / 4, part = lane % 4 * 2;
+    threadgroup float* tile = tiles + simd * 8 * TILE;
+    threadgroup float* sum = sums + simd * 64;
+    const Packed packed(weight, scales, biases, size_t(stream) * width + first + local, inputs);
+    simdgroup_float8x8 total(0);
+    for (uint at = 0; at < inputs; at += TILE) {
+        packed.open(tile + local * TILE, at, part);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < TILE; k += 8) {
+            simdgroup_float8x8 w, v;
+            simdgroup_load(w, tile + k, TILE, ulong2(0), true);
+            simdgroup_load(v, low + at + k, inputs);
+            simdgroup_multiply_accumulate(total, v, w, total);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(total, sum, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < ROWS * 8; i += LANES) {
+        sum[i] = sigmoid(sum[i]) * normed[(size_t(i / 8) * streams + stream) * width + first + i % 8];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (stream != 0) return;
+    for (uint i = lane; i < ROWS * 8; i += LANES) {
+        float mix = 0;
+        for (uint other = 0; other < streams; ++other) mix += sum[other * 64 + i];
+        mixed[size_t(i / 8) * width + first + i % 8] = mix / float(streams);
+    }
 }
 
 constant uint NORM_PARTS = 4;
@@ -708,6 +888,159 @@ kernel void gated_delta(
     for (uint i = 0; i < held; ++i) {
         for (uint j = 0; j < 4; ++j) kept[j * key_width + i * LANES + lane] = local[i][j];
     }
+}
+
+#define EIGHT(DO) DO(0) DO(1) DO(2) DO(3) DO(4) DO(5) DO(6) DO(7)
+#define SIXTEEN(DO) EIGHT(DO) DO(8) DO(9) DO(10) DO(11) DO(12) DO(13) DO(14) DO(15)
+
+constant uint PLAN = 6 * 64;
+
+kernel void delta_tiles(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant uint* p [[buffer(16)]],
+    uint2 at [[thread_position_in_grid]])
+{
+    const uint stride = p[0];
+    device const float4* from = (device const float4*)(x + size_t(at.y) * stride) + at.x;
+    *((device float4*)(y + size_t(at.y / 8) * 8 * stride + at.x / 2 * 64 + at.y % 8 * 8) + at.x % 2) = *from;
+}
+
+kernel void delta_plan(
+    device const float* tiles [[buffer(0)]],
+    device const float* decay [[buffer(1)]],
+    device const float* write [[buffer(2)]],
+    device const bfloat* log_rate [[buffer(3)]],
+    device const bfloat* rate_bias [[buffer(4)]],
+    device float* plan [[buffer(5)]],
+    constant uint* p [[buffer(16)]],
+    threadgroup float* local [[threadgroup(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint key_heads = p[1], value_heads = p[2], key_width = p[3], value_width = p[4];
+    const uint head = group.x, block = group.y;
+    const uint stride = 2 * key_heads * key_width + value_heads * value_width;
+    device const float* q = tiles + size_t(block) * 8 * stride + head / (value_heads / key_heads) * key_width * 8;
+    device const float* k = q + key_heads * key_width * 8;
+    simdgroup_float8x8 g(0), h(0);
+    for (uint j = 0; j < key_width / 8; ++j) {
+        simdgroup_float8x8 one, turned, query;
+        simdgroup_load(one, k + j * 64, 8);
+        simdgroup_load(turned, k + j * 64, 8, ulong2(0), true);
+        simdgroup_load(query, q + j * 64, 8, ulong2(0), true);
+        simdgroup_multiply_accumulate(g, one, turned, g);
+        simdgroup_multiply_accumulate(h, one, query, h);
+    }
+    threadgroup float* keys = local;
+    threadgroup float* asked = local + 64;
+    threadgroup float* keeps = local + 128;
+    threadgroup float* betas = local + 136;
+    simdgroup_store(g, keys, 8);
+    simdgroup_store(h, asked, 8);
+    if (lane < 8) {
+        const size_t at = (size_t(block) * 8 + lane) * value_heads + head;
+        const float a = decay[at] + float(rate_bias[head]);
+        keeps[lane] = exp(-exp(float(log_rate[head])) * (max(a, 0.0f) + log(1.0f + exp(-abs(a)))));
+        betas[lane] = sigmoid(write[at]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8) return;
+    device float* out = plan + (size_t(block) * value_heads + head) * PLAN;
+    float faded[8], all = 1, since = 1;
+    for (uint t = 0; t < 8; ++t) {
+        const float keep = keeps[t];
+        float total = t == lane;
+        for (uint i = 0; i < t; ++i) {
+            faded[i] *= keep;
+            total -= faded[i] * keys[i * 8 + t];
+        }
+        faded[t] = betas[t] * total;
+        all *= keep;
+        if (t > lane) since *= keep;
+        out[lane * 8 + t] = faded[t];
+        out[128 + lane * 8 + t] = t >= lane ? since * asked[lane * 8 + t] : 0.0f;
+        out[192 + lane * 8 + t] = 0;
+        out[256 + lane * 8 + t] = 0;
+    }
+    float until = 1;
+    for (uint t = 0; t <= lane; ++t) until *= keeps[t];
+    for (uint t = 0; t < 8; ++t) out[64 + lane * 8 + t] = -until * out[lane * 8 + t];
+    out[192 + lane * 9] = until;
+    out[256 + lane * 9] = since;
+    out[320 + lane] = all;
+}
+
+kernel void delta_memory(
+    device const float* tiles [[buffer(0)]],
+    device const float* plan [[buffer(1)]],
+    device float* state [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint* p [[buffer(16)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]])
+{
+    const uint blocks = p[0] / 8, key_heads = p[1], value_heads = p[2], key_width = p[3], value_width = p[4];
+    const uint dv = (group.x * simds + simd) * 8, head = group.y;
+    if (dv >= value_width) return;
+    const uint stride = 2 * key_heads * key_width + value_heads * value_width;
+    device const float* q = tiles + head / (value_heads / key_heads) * key_width * 8;
+    device const float* k = q + key_heads * key_width * 8;
+    device const float* v = tiles + (2 * key_heads * key_width + head * value_width + dv) * 8;
+    device const float* steps = plan + head * PLAN;
+    device float* kept = state + (size_t(head) * value_width + dv) * key_width;
+    device float* out = y + head * value_width + dv;
+#define OPEN(j) simdgroup_float8x8 s##j; simdgroup_load(s##j, kept + j * 8, key_width);
+    SIXTEEN(OPEN)
+#undef OPEN
+    float scale = 1;
+    for (uint block = 0; block < blocks; ++block) {
+        simdgroup_float8x8 found(0), read(0);
+#define LOOK(j) { \
+            simdgroup_float8x8 turned, query; \
+            simdgroup_load(turned, k + j * 64, 8, ulong2(0), true); \
+            simdgroup_load(query, q + j * 64, 8, ulong2(0), true); \
+            simdgroup_multiply_accumulate(found, s##j, turned, found); \
+            simdgroup_multiply_accumulate(read, s##j, query, read); \
+        }
+        SIXTEEN(LOOK)
+#undef LOOK
+        simdgroup_float8x8 value, solve, undo, ask, fades, rest;
+        simdgroup_load(value, v, 8, ulong2(0), true);
+        simdgroup_load(solve, steps, 8);
+        simdgroup_load(undo, steps + 64, 8);
+        simdgroup_load(ask, steps + 128, 8);
+        simdgroup_load(fades, steps + 192, 8);
+        simdgroup_load(rest, steps + 256, 8);
+        const simdgroup_float8x8 sized(scale);
+        simdgroup_float8x8 delta = value * solve, seen = read * sized * fades;
+        simdgroup_multiply_accumulate(delta, found * sized, undo, delta);
+        simdgroup_multiply_accumulate(seen, delta, ask, seen);
+        simdgroup_store(seen, out, value_heads * value_width, ulong2(0), true);
+        scale *= steps[320];
+        const bool faint = scale < 0.01f;
+        if (faint) {
+            const simdgroup_float8x8 down(scale);
+#define FADE(j) s##j = s##j * down;
+            SIXTEEN(FADE)
+#undef FADE
+            scale = 1;
+        }
+        const simdgroup_float8x8 change = delta * rest * simdgroup_float8x8(1.0f / scale);
+#define LEARN(j) { simdgroup_float8x8 one; simdgroup_load(one, k + j * 64, 8); simdgroup_multiply_accumulate(s##j, change, one, s##j); }
+        SIXTEEN(LEARN)
+#undef LEARN
+        q += 8 * size_t(stride);
+        k += 8 * size_t(stride);
+        v += 8 * size_t(stride);
+        steps += value_heads * PLAN;
+        out += 8 * size_t(value_heads) * value_width;
+    }
+    const simdgroup_float8x8 down(scale);
+#define CLOSE(j) simdgroup_store(s##j * down, kept + j * 8, key_width);
+    SIXTEEN(CLOSE)
+#undef CLOSE
 }
 
 kernel void gated_norm(
@@ -989,6 +1322,147 @@ kernel void attention(
     if (lane == 0) { to[width] = top; to[width + 1] = sum; }
 }
 
+constant uint TOGETHER = 256;
+constant uint SHARE = TOGETHER / 8;
+
+kernel void attention_tiles(
+    device const float* queries [[buffer(0)]],
+    device const half* keys [[buffer(1)]],
+    device const half* values [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    device const uint* selected [[buffer(4), function_constant(SPARSE)]],
+    constant uint* p [[buffer(16)]],
+    threadgroup float* scores [[threadgroup(0)]],
+    threadgroup float* seen [[threadgroup(1)]],
+    threadgroup float* peaks [[threadgroup(2)]],
+    threadgroup half* copies [[threadgroup(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint width = ATTENTION_WIDTH, heads = p[1], key_heads = p[2], past = p[3], ratio = p[4], budget = p[5];
+    const uint key_head = group.x, row = group.y;
+    const uint end = past + row + 1, complete = end / ratio;
+    const bool sparse = SPARSE && complete > budget;
+    const uint listed = sparse ? budget : 0, tail = sparse ? complete : 0;
+    const uint fours = listed + (end - tail * 4 + 3) / 4;
+    device const uint* list = SPARSE ? selected + size_t(row) * budget : nullptr;
+    device const float* q = queries + (size_t(row) * heads + key_head * 8) * width;
+    const size_t step = size_t(key_heads) * width;
+    const float scale = rsqrt(float(width));
+    const uint mine = lane % 8;
+    threadgroup half* copy = copies + simd * 8 * 64;
+    threadgroup float* sums = peaks + 64;
+    float peak[8], total[8];
+    for (uint h = 0; h < 8; ++h) { peak[h] = -INFINITY; total[h] = 0; }
+    for (uint i = lane + simd * 32; i < 8 * width; i += 256) seen[i] = 0;
+    for (uint from = 0; from < fours; from += TOGETHER / 4) {
+        float best = -INFINITY;
+        for (uint g = simd * (SHARE / 8); g < (simd + 1) * (SHARE / 8); g += 2) {
+            threadgroup float* to = scores + g * 8;
+            if (from + g * 2 >= fours) {
+                for (uint i = lane; i < 128; i += LANES) to[i / 16 * TOGETHER + i % 16] = -INFINITY;
+                continue;
+            }
+            const uint four = from + g * 2 + lane / 8;
+            uint at = 0;
+            bool valid = four < fours;
+            if (valid) {
+                at = (SPARSE && sparse ? (four < listed ? list[four] : tail + four - listed) : four) * 4 + lane / 2 % 4;
+                valid = at < end;
+            }
+            device const half4* key = (device const half4*)(keys + size_t(valid ? at : 0) * step + key_head * width) + lane % 2 * 4;
+            threadgroup half4* put = (threadgroup half4*)(copy + lane / 2 * 32) + lane % 2 * 4;
+            simdgroup_float8x8 found(0), more(0);
+            for (uint d = 0; d < width; d += 32) {
+                for (uint u = 0; u < 4; ++u) put[u] = key[d / 4 + u];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint j = 0; j < 32; j += 8) {
+                    simdgroup_float8x8 a;
+                    simdgroup_half8x8 b;
+                    simdgroup_load(a, q + d + j, width);
+                    simdgroup_load(b, copy + j, 32, ulong2(0), true);
+                    simdgroup_multiply_accumulate(found, a, b, found);
+                    simdgroup_load(b, copy + 256 + j, 32, ulong2(0), true);
+                    simdgroup_multiply_accumulate(more, a, b, more);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            simdgroup_store(found, to, TOGETHER);
+            simdgroup_store(more, to + 8, TOGETHER);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint column = lane / 2;
+            for (uint h = lane % 2; h < 8; h += 2) to[h * TOGETHER + column] = valid ? to[h * TOGETHER + column] * scale : -INFINITY;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (lane < 8) {
+            for (uint k = simd * SHARE; k < (simd + 1) * SHARE; ++k) best = max(best, scores[lane * TOGETHER + k]);
+            peaks[simd * 8 + lane] = best;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fade[8];
+        for (uint h = 0; h < 8; ++h) {
+            float top = peak[h];
+            for (uint s = 0; s < 8; ++s) top = max(top, peaks[s * 8 + h]);
+            fade[h] = exp(peak[h] - top);
+            peak[h] = top;
+        }
+        for (uint h = 0; h < 8; ++h) {
+            float weight = 0;
+            if (lane < SHARE) {
+                threadgroup float& score = scores[h * TOGETHER + simd * SHARE + lane];
+                weight = exp(score - peak[h]);
+                score = weight;
+            }
+            const float sum = simd_sum(weight);
+            if (lane == 0) sums[simd * 8 + h] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = 0; h < 8; ++h) {
+            total[h] *= fade[h];
+            for (uint s = 0; s < 8; ++s) total[h] += sums[s * 8 + h];
+        }
+        const uint first = simd * 32;
+        for (uint h = lane / 8 ; h < 8; h += 4) {
+            threadgroup float4* old = (threadgroup float4*)(seen + h * width + first);
+            old[mine] *= fade[h];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 a, b, c, d;
+        simdgroup_load(a, seen + first, width);
+        simdgroup_load(b, seen + first + 8, width);
+        simdgroup_load(c, seen + first + 16, width);
+        simdgroup_load(d, seen + first + 24, width);
+        for (uint g = 0; g < TOGETHER / 8 && from + g * 2 < fours; g += 2) {
+            threadgroup half4* put = (threadgroup half4*)(copy + lane / 2 * 32) + lane % 2 * 4;
+            const uint four = from + g * 2 + lane / 8;
+            uint at = 0;
+            if (four < fours) at = (SPARSE && sparse ? (four < listed ? list[four] : tail + four - listed) : four) * 4 + lane / 2 % 4;
+            if (at >= end) at = 0;
+            device const half4* value = (device const half4*)(values + size_t(at) * step + key_head * width + first) + lane % 2 * 4;
+            for (uint u = 0; u < 4; ++u) put[u] = value[u];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 w;
+            simdgroup_half8x8 v;
+            simdgroup_load(w, scores + g * 8, TOGETHER);
+#define BLEND(to, j) simdgroup_load(v, copy + j, 32); simdgroup_multiply_accumulate(to, w, v, to);
+            BLEND(a, 0) BLEND(b, 8) BLEND(c, 16) BLEND(d, 24)
+            simdgroup_load(w, scores + g * 8 + 8, TOGETHER);
+            BLEND(a, 256) BLEND(b, 264) BLEND(c, 272) BLEND(d, 280)
+#undef BLEND
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(a, seen + first, width);
+        simdgroup_store(b, seen + first + 8, width);
+        simdgroup_store(c, seen + first + 16, width);
+        simdgroup_store(d, seen + first + 24, width);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float* to = y + (size_t(row) * heads + key_head * 8 + simd) * (width + 2);
+    for (uint i = lane; i < width; i += 32) to[i] = seen[simd * width + i];
+    if (lane == 0) { to[width] = peak[simd]; to[width + 1] = total[simd]; }
+}
+
 kernel void join_attention(
     device const float* parts [[buffer(0)]],
     device float* y [[buffer(1)]],
@@ -1011,6 +1485,37 @@ kernel void join_attention(
     float open = 1;
     if (GATED) open = sigmoid(gate[(size_t(at.y) * heads + head) * 2 * width + width + i]);
     y[size_t(at.y) * heads * width + at.x] = total / sum * open;
+}
+
+kernel void route_few(
+    device const float* logits [[buffer(0)]],
+    device uint* experts [[buffer(1)]],
+    device float* weights [[buffer(2)]],
+    constant uint* p [[buffer(16)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    device const float* in = logits + size_t(row) * 256 + lane;
+    float4 a = float4(in[0], in[32], in[64], in[96]), b = float4(in[128], in[160], in[192], in[224]);
+    const uint4 first = uint4(0, 1, 2, 3) * LANES + lane, second = first + 4 * LANES;
+    float top = 0, total = 0, mine = 0;
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 8; ++k) {
+        const float4 pairs = max(a, b);
+        const float best = simd_max(max(max(pairs.x, pairs.y), max(pairs.z, pairs.w)));
+        const uint4 found = min(select(uint4(UINT_MAX), first, a == best), select(uint4(UINT_MAX), second, b == best));
+        const uint expert = simd_min(min(min(found.x, found.y), min(found.z, found.w)));
+        a = select(a, float4(-INFINITY), first == expert);
+        b = select(b, float4(-INFINITY), second == expert);
+        if (k == 0) top = best;
+        const float chosen = exp(best - top);
+        total += chosen;
+        if (lane == k) {
+            mine = chosen;
+            experts[row * 8 + k] = expert;
+        }
+    }
+    if (lane < 8) weights[row * 8 + lane] = mine / total;
 }
 
 kernel void route(

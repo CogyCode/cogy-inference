@@ -10,7 +10,7 @@ use cogy_inference::pack::{Bits, pack};
 use cogy_inference::serve::{Service, router};
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "\n  cogy-inference serve --model <folder> --name <name> --context <tokens> --host <address> --port <port> [--expert-memory <GB>] [--packed <file>] [--draft <folder>]\n      [--sessions <folder> --session-space <GB>] [--profiles <folder>] [--neural <folder>]\n  cogy-inference neural --model <folder> --out <folder>\n  cogy-inference convert --original <folder> --expert-bits <2 to 8> --other-bits <2 to 8> --out <folder>\n  cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4> [--other-bits <2 to 8>] --out <file>";
+const USAGE: &str = "\n  cogy-inference serve --model <folder> --name <name> --context <tokens> --host <address> --port <port> [--expert-memory <GB>] [--packed <file>] [--draft <folder>]\n      [--sessions <folder> --session-space <GB>] [--profiles <folder>] [--neural <folder>] [--slots <number>]\n  cogy-inference neural --model <folder> --out <folder>\n  cogy-inference convert --original <folder> --expert-bits <2 to 8> --other-bits <2 to 8> --out <folder>\n  cogy-inference pack --model <folder> [--original <folder>] --expert-bits <2 to 4> [--other-bits <2 to 8>] --out <file>";
 
 const SERVE_HELP: &str = "\
   --model <folder>         Folder of the model
@@ -25,6 +25,7 @@ const SERVE_HELP: &str = "\
   --session-space <GB>     SSD space for conversations
   --profiles <folder>      Folder that keeps which experts each kind of job uses
   --neural <folder>        Neural Engine files made by neural
+  --slots <number>         Conversations answered side by side, 1 to 16
 ";
 
 fn main() -> Result<()> {
@@ -39,7 +40,7 @@ fn main() -> Result<()> {
             print!("{SERVE_HELP}");
             Ok(())
         }
-        Some("serve") => serve(options(given, &["--model", "--name", "--context", "--host", "--port", "--expert-memory", "--packed", "--draft", "--sessions", "--session-space", "--profiles", "--neural"])?),
+        Some("serve") => serve(options(given, &["--model", "--name", "--context", "--host", "--port", "--expert-memory", "--packed", "--draft", "--sessions", "--session-space", "--profiles", "--neural", "--slots"])?),
         Some("convert") => {
             let mut options = options(given, &["--original", "--expert-bits", "--other-bits", "--out"])?;
             let experts = take(&mut options, "--expert-bits")?.parse().context("--expert-bits is not a number")?;
@@ -104,12 +105,13 @@ fn serve(mut options: HashMap<String, String>) -> Result<()> {
     let profiles = options.remove("--profiles").map(Into::into);
     let draft = options.remove("--draft").map(Into::into);
     let neural = options.remove("--neural").map(Into::into);
+    let slots = options.remove("--slots").map_or(Ok(1), |n| n.parse().context("--slots is not a number"))?;
     let mut take = |name: &str| take(&mut options, name);
     let (model, name) = (take("--model")?, take("--name")?);
     let context = take("--context")?.parse().context("--context is not a number of tokens")?;
     let host: IpAddr = take("--host")?.parse().context("--host is not an address")?;
     let port: u16 = take("--port")?.parse().context("--port is not a port")?;
-    let worker = Worker::start(model.into(), Options { context, expert_memory, experts, draft, sessions, profiles, neural })?;
+    let worker = Worker::start(model.into(), Options { context, expert_memory, experts, draft, sessions, profiles, neural, slots })?;
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind((host, port)).await.with_context(|| format!("{host}:{port} cannot be used"))?;
         println!("{name} is ready at http://{}", listener.local_addr()?);

@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Map, Value};
@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::answer::{Answer, Part};
 use crate::image::{Picture, decode};
-use crate::model::{Model, Options, Steps};
+use crate::model::{Model, Neural, Options, Steps};
 use crate::pool::Traffic;
 use crate::profile::Profiles;
 use crate::sample::{Sampler, Sampling};
@@ -21,6 +21,8 @@ use crate::text::{Prompt, Text, pictures};
 const MARKED_EVERY: usize = 4;
 const MOST_PICTURES: usize = 32;
 const MOST_WAITING: usize = 32;
+const ANSWER_ROOM: usize = 4096;
+const STEP_ROOM: usize = 64;
 
 pub struct Job {
     pub messages: Vec<Value>,
@@ -46,6 +48,7 @@ pub struct Loaded {
     pub context: usize,
     pub sampling: Sampling,
     pub profiles: bool,
+    pub slots: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -57,6 +60,11 @@ pub struct Status {
     pub writing: f64,
     pub steps: [Steps; 2],
     pub traffic: Option<Traffic>,
+    pub neural: Option<Neural>,
+    pub slots: usize,
+    pub active: usize,
+    pub waiting: usize,
+    pub memory: [usize; 2],
 }
 
 pub struct Worker {
@@ -102,22 +110,7 @@ impl Worker {
                 Err(error) => return drop(ready.send(Err(error))),
             };
             if ready.send(Ok(loaded)).is_ok() {
-                queue.into_iter().for_each(|asked| {
-                    let job = match asked {
-                        Asked::Job(job) => {
-                            taken.fetch_sub(1, Ordering::Relaxed);
-                            *job
-                        }
-                        Asked::Stop(done) => return drop(done.send(engine.model.store())),
-                    };
-                    shown.lock().unwrap_or_else(|e| e.into_inner()).busy = true;
-                    let events = job.events.clone();
-                    if catch_unwind(AssertUnwindSafe(|| engine.answer(job))).is_err() {
-                        engine.model.reset();
-                        drop(events.send(Event::Failed("the engine could not process this request".into())));
-                    }
-                    *shown.lock().unwrap_or_else(|e| e.into_inner()) = engine.status();
-                });
+                engine.serve(&queue, &taken, &shown);
             }
         })?;
         let loaded = opened.recv().context("the model thread stopped while loading")??;
@@ -162,11 +155,46 @@ pub fn next(model: &mut Model, sampler: &mut Sampler, token: u32, longest: usize
 struct Engine {
     stopping: Arc<AtomicBool>,
     model: Model,
-    text: Text,
+    text: Arc<Text>,
     answered: usize,
     speeds: [f64; 2],
     profiles: Option<Profiles>,
     profile: Option<String>,
+    active: Vec<Running>,
+    waiting: VecDeque<Waiting>,
+    used: Vec<usize>,
+    clock: usize,
+}
+
+struct Waiting {
+    job: Job,
+    tokens: Vec<u32>,
+    thinking: bool,
+}
+
+struct Writing {
+    began: Instant,
+    sampler: Sampler,
+    answer: Answer,
+    ready: VecDeque<u32>,
+    completion: usize,
+    longest: usize,
+}
+
+struct Running {
+    seat: usize,
+    job: Job,
+    prompt: Vec<u32>,
+    thinking: bool,
+    cached: usize,
+    read: usize,
+    began: Instant,
+    reading: f64,
+    writing: Option<Writing>,
+    guessed: usize,
+    accepted: usize,
+    before: Vec<u64>,
+    finished: Option<(&'static str, usize, f64)>,
 }
 
 fn defaults(folder: &Path) -> Result<Sampling> {
@@ -181,53 +209,206 @@ impl Engine {
         let (sampling, text) = (defaults(folder)?, Text::open(folder)?);
         let profiles = options.profiles.as_deref().map(Profiles::open).transpose()?;
         let model = Model::open(folder, options)?;
-        Ok((Self { stopping, model, text, answered: 0, speeds: [0.0; 2], profiles, profile: None }, Loaded { context: options.context, sampling, profiles: options.profiles.is_some() }))
+        let used = vec![0; model.slots()];
+        Ok((Self { stopping, model, text: Arc::new(text), answered: 0, speeds: [0.0; 2], profiles, profile: None, active: Vec::new(), waiting: VecDeque::new(), used, clock: 0 }, Loaded { context: options.context, sampling, profiles: options.profiles.is_some(), slots: options.slots }))
     }
 
     fn status(&self) -> Status {
         Status {
-            busy: false,
+            busy: !self.active.is_empty() || !self.waiting.is_empty(),
+            slots: self.model.slots(),
+            active: self.active.len(),
+            waiting: self.waiting.len(),
+            memory: self.model.memory(),
             held: self.model.tokens().len(),
             answered: self.answered,
             reading: self.speeds[0],
             writing: self.speeds[1],
             steps: self.model.steps(),
             traffic: self.model.traffic(),
+            neural: self.model.neural(),
         }
     }
 
-    fn halted(&self, job: &Job) -> bool {
-        let stopping = self.stopping.load(Ordering::Relaxed);
-        if stopping {
-            drop(job.events.send(Event::Failed("the engine is stopping".into())));
+    fn serve(&mut self, queue: &mpsc::Receiver<Asked>, taken: &AtomicUsize, shown: &Mutex<Status>) {
+        let mut paused = Duration::ZERO;
+        let mut reader = 0;
+        loop {
+            let idle = self.active.is_empty() && self.waiting.is_empty();
+            let mut asked = if idle {
+                match queue.recv() {
+                    Ok(asked) => Some(asked),
+                    Err(_) => return,
+                }
+            } else {
+                queue.try_recv().ok()
+            };
+            while let Some(next) = asked {
+                match next {
+                    Asked::Job(job) => {
+                        shown.lock().unwrap_or_else(|e| e.into_inner()).busy = true;
+                        if !self.prepare(*job) {
+                            taken.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    Asked::Stop(done) => {
+                        self.abandon("the engine is stopping", taken);
+                        return drop(done.send(self.model.store_all()));
+                    }
+                }
+                asked = queue.try_recv().ok();
+            }
+            if self.stopping.load(Ordering::Relaxed) {
+                self.abandon("the engine is stopping", taken);
+                continue;
+            }
+            while let Some(next) = self.waiting.pop_front() {
+                let Some(seat) = self.choose(&next.tokens) else {
+                    self.waiting.push_front(next);
+                    break;
+                };
+                taken.fetch_sub(1, Ordering::Relaxed);
+                self.admit(next, seat);
+            }
+            self.show(shown);
+            let began = Instant::now();
+            loop {
+                for at in (0..self.active.len()).rev() {
+                    if self.active[at].writing.is_some() {
+                        self.turn(at);
+                    }
+                }
+                let more = self.active.iter().any(|r| r.writing.is_some()) && self.active.iter().any(|r| r.writing.is_none());
+                if !more || began.elapsed() >= paused || self.stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            let readers: Vec<usize> = (0..self.active.len()).filter(|at| self.active[*at].writing.is_none()).collect();
+            paused = Duration::ZERO;
+            if !readers.is_empty() {
+                reader += 1;
+                let began = Instant::now();
+                let left = |at: &usize| self.active[*at].prompt.len() - self.active[*at].cached - self.active[*at].read;
+                let short = readers.iter().copied().filter(|at| left(at) <= self.model.grain()).min_by_key(left);
+                self.turn(short.unwrap_or(readers[reader % readers.len()]));
+                paused = began.elapsed();
+            }
+            self.show(shown);
         }
-        stopping
     }
 
-    fn answer(&mut self, job: Job) {
-        if self.halted(&job) {
-            return;
+    fn show(&self, shown: &Mutex<Status>) {
+        *shown.lock().unwrap_or_else(|e| e.into_inner()) = self.status();
+    }
+
+    fn abandon(&mut self, why: &str, taken: &AtomicUsize) {
+        for running in self.active.drain(..) {
+            drop(running.job.events.send(Event::Failed(why.into())));
         }
-        let prompt = match self.text.prompt(&job.messages, &job.tools, &job.settings) {
-            Ok(prompt) => prompt,
-            Err(error) => return drop(job.events.send(Event::Refused(format!("{error:#}")))),
-        };
-        let prompt = match self.look(&job.messages, prompt) {
-            Ok(prompt) => prompt,
-            Err(error) => return drop(job.events.send(Event::Refused(format!("{error:#}")))),
-        };
-        let context = self.model.context();
-        if prompt.tokens.len() >= context {
-            let message = format!("the prompt is {} tokens and the context is {context}", prompt.tokens.len());
-            return drop(job.events.send(Event::Refused(message)));
+        for waiting in self.waiting.drain(..) {
+            taken.fetch_sub(1, Ordering::Relaxed);
+            drop(waiting.job.events.send(Event::Failed(why.into())));
         }
+    }
+
+    fn prepare(&mut self, job: Job) -> bool {
+        let events = job.events.clone();
+        let read = catch_unwind(AssertUnwindSafe(|| -> Result<Prompt> {
+            let prompt = self.text.prompt(&job.messages, &job.tools, &job.settings)?;
+            let prompt = self.look(&job.messages, prompt)?;
+            let context = self.model.context();
+            ensure!(!prompt.tokens.is_empty(), "the prompt is empty");
+            ensure!(prompt.tokens.len() < context, "the prompt is {} tokens and the context is {context}", prompt.tokens.len());
+            Ok(prompt)
+        }));
+        match read {
+            Ok(Ok(prompt)) => {
+                self.waiting.push_back(Waiting { job, tokens: prompt.tokens, thinking: prompt.thinking });
+                return true;
+            }
+            Ok(Err(error)) => drop(events.send(Event::Refused(format!("{error:#}")))),
+            Err(_) => drop(events.send(Event::Failed("the engine could not process this request".into()))),
+        }
+        false
+    }
+
+    fn is_busy(&self, seat: usize) -> bool {
+        self.active.iter().any(|running| running.seat == seat)
+    }
+
+    fn choose(&mut self, prompt: &[u32]) -> Option<usize> {
+        let idle: Vec<usize> = (0..self.model.slots()).filter(|seat| !self.is_busy(*seat)).collect();
+        let best = idle.iter().copied().max_by_key(|seat| self.model.reach(*seat, prompt))?;
+        let reach = self.model.reach(best, prompt);
+        let empty = idle.iter().copied().filter(|seat| self.model.length(*seat) == 0).min_by_key(|seat| !self.model.is_open(*seat));
+        let oldest = idle.iter().copied().min_by_key(|seat| self.used[*seat])?;
+        let seat = if reach > 0 && reach * 2 >= self.model.length(best) { best } else { empty.unwrap_or(oldest) };
+        let wanted = (prompt.len() + ANSWER_ROOM).min(self.model.context());
+        (self.clear_for(seat, wanted) || self.active.is_empty()).then_some(seat)
+    }
+
+    fn clear_for(&mut self, seat: usize, tokens: usize) -> bool {
+        while !self.model.fits(seat, tokens) {
+            let idle = (0..self.model.slots()).filter(|other| *other != seat && *other != self.model.seat() && !self.is_busy(*other) && self.model.is_open(*other));
+            let Some(oldest) = idle.min_by_key(|other| self.used[*other]) else { return false };
+            if let Err(error) = self.model.leave(oldest) {
+                eprintln!("a conversation could not be saved: {error:#}");
+            }
+        }
+        true
+    }
+
+    fn admit(&mut self, next: Waiting, seat: usize) {
+        let Waiting { job, tokens, thinking } = next;
+        let events = job.events.clone();
+        let began = Instant::now();
         let before = self.model.usage().to_vec();
-        let written = self.change_profile(job.profile.as_deref())
-            .and_then(|()| self.write(&job, &prompt.tokens, prompt.thinking))
-            .and_then(|()| self.learn_profile(&before));
-        if let Err(error) = written {
-            self.model.reset();
-            drop(job.events.send(Event::Failed(format!("{error:#}"))));
+        let ready = catch_unwind(AssertUnwindSafe(|| -> Result<usize> {
+            self.change_profile(job.profile.as_deref())?;
+            self.model.sit(seat)?;
+            let cached = self.model.resume(&tokens)?;
+            self.model.reserve(tokens.len() + 1)?;
+            Ok(cached)
+        }));
+        self.clock += 1;
+        self.used[seat] = self.clock;
+        match ready {
+            Ok(Ok(cached)) => self.active.push(Running { seat, job, prompt: tokens, thinking, cached, read: 0, began, reading: 0.0, writing: None, guessed: 0, accepted: 0, before, finished: None }),
+            Ok(Err(error)) => {
+                self.model.reset();
+                drop(events.send(Event::Failed(format!("{error:#}"))));
+            }
+            Err(_) => {
+                self.model.reset();
+                drop(events.send(Event::Failed("the engine could not process this request".into())));
+            }
+        }
+    }
+
+    fn turn(&mut self, at: usize) {
+        let mut running = self.active.remove(at);
+        let events = running.job.events.clone();
+        let steps = self.model.steps();
+        let taken = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+            self.model.sit(running.seat)?;
+            if running.writing.is_some() { self.write(&mut running) } else { self.read(&mut running) }
+        }));
+        let count = |of: fn(&Steps) -> usize| self.model.steps().iter().map(of).sum::<usize>() - steps.iter().map(of).sum::<usize>();
+        running.guessed += count(|s| s.guessed);
+        running.accepted += count(|s| s.accepted);
+        self.clock += 1;
+        self.used[running.seat] = self.clock;
+        match taken {
+            Ok(Ok(true)) => self.active.insert(at, running),
+            Ok(Ok(false)) => self.close(running),
+            Ok(Err(error)) => {
+                self.model.reset();
+                drop(events.send(Event::Failed(format!("{error:#}"))));
+            }
+            Err(_) => {
+                self.model.reset();
+                drop(events.send(Event::Failed("the engine could not process this request".into())));
+            }
         }
     }
 
@@ -249,7 +430,8 @@ impl Engine {
                 None => tokens.push(*token),
             }
         }
-        self.model.forget_pictures(&tokens);
+        let others = self.active.iter().map(|r| &r.prompt).chain(self.waiting.iter().map(|w| &w.tokens));
+        self.model.forget_pictures(&tokens.iter().chain(others.flatten()).copied().collect::<Vec<_>>());
         Ok(Prompt { tokens, thinking: prompt.thinking })
     }
 
@@ -273,79 +455,125 @@ impl Engine {
         profiles.learn(name, &uses)
     }
 
-    fn write(&mut self, job: &Job, prompt: &[u32], thinking: bool) -> Result<()> {
-        let began = Instant::now();
-        let cached = self.model.resume(prompt)?;
-        let mut logits = Vec::new();
-        let (chunk, grain, stride) = (self.model.chunk(), self.model.grain(), self.model.stride());
-        let fresh = &prompt[cached..];
-        let (whole, tail) = fresh.split_at(fresh.len().saturating_sub(1) / grain * grain);
-        let mut read = 0;
-        for part in whole.chunks(stride).chain([tail]) {
-            if self.halted(job) {
-                return Ok(());
-            }
-            if job.events.is_closed() {
-                return Ok(());
-            }
-            if read > 0 && (read == whole.len() || (read / chunk).is_multiple_of(MARKED_EVERY)) {
-                self.model.mark();
-            }
-            read += part.len();
-            self.model.expect_more(fresh.len() - read);
-            logits = self.model.feed(part)?;
+    fn read(&mut self, running: &mut Running) -> Result<bool> {
+        if running.job.events.is_closed() {
+            return Ok(false);
+        }
+        let (chunk, grain) = (self.model.chunk(), self.model.grain());
+        let fresh = &running.prompt[running.cached..];
+        let whole = fresh.len().saturating_sub(1) / grain * grain;
+        let stride = match (self.active.iter().any(|r| r.writing.is_some()), self.model.slots()) {
+            (true, _) => grain,
+            (false, 1) => self.model.stride(),
+            (false, _) => (self.model.stride() / 2).max(grain),
+        };
+        let read = running.read;
+        if read > 0 && (read == whole || read.is_multiple_of(MARKED_EVERY * chunk)) {
+            self.model.mark();
+        }
+        let to = if read < whole { (read + stride).min(whole) } else { fresh.len() };
+        self.model.expect_more(fresh.len() - to);
+        let logits = self.model.feed(&fresh[read..to])?;
+        running.read = to;
+        if to < fresh.len() {
+            return Ok(true);
         }
         self.model.mark();
-        let reading = began.elapsed().as_secs_f64();
-        self.speeds[0] = (prompt.len() - cached) as f64 / reading;
-        let steps = self.model.steps();
-        let began = Instant::now();
-        ensure!(!logits.is_empty(), "the prompt is empty");
-        let room = self.model.context() - prompt.len();
-        let longest = job.longest.map_or(room, |n| n.min(room));
-        let mut sampler = Sampler::new(job.sampling);
-        let mut answer = Answer::new(&self.text, &job.tools, &job.stops, thinking);
-        let mut completion = 0;
-        let mut reason = "length";
-        let mut ready = VecDeque::from([sampler.pick(&logits)]);
-        'writing: while let Some(token) = ready.pop_front() {
-            completion += 1;
+        running.reading = running.began.elapsed().as_secs_f64();
+        self.speeds[0] = fresh.len() as f64 / running.reading;
+        let room = self.model.context() - running.prompt.len();
+        let mut sampler = Sampler::new(running.job.sampling);
+        running.writing = Some(Writing {
+            began: Instant::now(),
+            ready: VecDeque::from([sampler.pick(&logits)]),
+            sampler,
+            answer: Answer::new(self.text.clone(), running.job.tools.clone(), running.job.stops.clone(), running.thinking),
+            completion: 0,
+            longest: running.job.longest.map_or(room, |n| n.min(room)),
+        });
+        Ok(true)
+    }
+
+    fn write(&mut self, running: &mut Running) -> Result<bool> {
+        let Running { job, writing: Some(writing), .. } = running else { return Ok(false) };
+        let mut reason = None;
+        while let Some(token) = writing.ready.pop_front() {
+            writing.completion += 1;
             if self.model.config.stops.contains(&token) {
-                ensure!(!answer.calling(), "the model stopped inside a tool call");
-                reason = if answer.called() { "tool_calls" } else { "stop" };
+                ensure!(!writing.answer.calling(), "the model stopped inside a tool call");
+                reason = Some(if writing.answer.called() { "tool_calls" } else { "stop" });
                 break;
             }
-            let read = answer.push(token)?;
-            for part in read.parts {
-                if job.events.send(Event::Part(part)).is_err() {
-                    break 'writing;
-                }
-            }
+            let read = writing.answer.push(token)?;
+            let sent = read.parts.into_iter().all(|part| job.events.send(Event::Part(part)).is_ok());
             if read.stopped {
-                reason = "stop";
+                reason = Some("stop");
                 break;
             }
-            if self.halted(job) {
-                return Ok(());
-            }
-            if job.events.is_closed() || completion == longest {
+            if !sent || job.events.is_closed() || writing.completion == writing.longest {
+                reason = Some("length");
                 break;
             }
-            if ready.is_empty() {
-                ready.extend(next(&mut self.model, &mut sampler, token, longest - completion)?);
+            if writing.ready.is_empty() {
+                let wanted = self.model.length(running.seat) + STEP_ROOM;
+                if wanted > self.model.room() {
+                    self.clear_for(running.seat, wanted.min(self.model.context()));
+                }
+                let found = next(&mut self.model, &mut writing.sampler, token, writing.longest - writing.completion)?;
+                writing.ready.extend(found);
+                return Ok(true);
             }
         }
-        if let Some(part) = answer.finish() {
+        let Some(reason) = reason else { return Ok(true) };
+        if let Some(part) = writing.answer.finish() {
             drop(job.events.send(Event::Part(part)));
         }
+        let (completion, took) = (writing.completion, writing.began.elapsed().as_secs_f64());
+        self.speeds[1] = completion as f64 / took;
+        running.finished = Some((reason, completion, took));
+        Ok(false)
+    }
+
+    fn close(&mut self, running: Running) {
+        let Some((reason, completion, writing)) = running.finished else { return };
+        if let Err(error) = self.learn_profile(&running.before) {
+            eprintln!("the expert profile could not be saved: {error:#}");
+        }
         self.answered += 1;
-        let writing = began.elapsed().as_secs_f64();
-        self.speeds[1] = completion as f64 / writing;
-        let count = |of: fn(&Steps) -> usize| self.model.steps().iter().map(of).sum::<usize>() - steps.iter().map(of).sum::<usize>();
-        let (guessed, accepted) = (count(|s| s.guessed), count(|s| s.accepted));
-        println!("done: {} tokens in, {cached} cached, {completion} out, read at {:.0} tok/s in {reading:.2} s, wrote at {:.1} tok/s, {accepted} of {guessed} guesses kept",
-            prompt.len(), self.speeds[0], self.speeds[1]);
-        drop(job.events.send(Event::Done { reason, prompt: prompt.len(), cached, completion, reading, writing, guessed, accepted }));
-        Ok(())
+        let Running { cached, reading, guessed, accepted, .. } = running;
+        let prompt = running.prompt.len();
+        println!("done: {prompt} tokens in, {cached} cached, {completion} out, read at {:.0} tok/s in {reading:.2} s, wrote at {:.1} tok/s, {accepted} of {guessed} guesses kept",
+            (prompt - cached) as f64 / reading, completion as f64 / writing);
+        drop(running.job.events.send(Event::Done { reason, prompt, cached, completion, reading, writing, guessed, accepted }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_goes_back_to_its_own_seat() {
+        let folder = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny"));
+        let options = Options { context: 400, slots: 3, ..Options::default() };
+        let (mut engine, _) = Engine::open(folder, &options, Arc::default()).unwrap();
+        let talks: [Vec<u32>; 4] = [3, 5, 7, 11].map(|step| (0..60).map(|i| (i * step + step) % 120).collect());
+        let more = |talk: &[u32]| [talk, &[9, 9, 9]].concat();
+        for (seat, talk) in talks[..2].iter().enumerate() {
+            assert_eq!(engine.choose(talk), Some(seat));
+            engine.model.sit(seat).unwrap();
+            engine.model.feed(talk).unwrap();
+            engine.model.mark();
+            engine.used[seat] = seat + 1;
+        }
+        assert_eq!(engine.choose(&more(&talks[1])), Some(1));
+        assert_eq!(engine.choose(&more(&talks[0])), Some(0));
+        assert_eq!(engine.choose(&talks[2]), Some(2));
+        engine.model.sit(2).unwrap();
+        engine.model.feed(&talks[2]).unwrap();
+        engine.used[2] = 3;
+        assert_eq!(engine.choose(&talks[3]), Some(0));
+        engine.used[0] = 4;
+        assert_eq!(engine.choose(&talks[3]), Some(1));
     }
 }

@@ -147,6 +147,19 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn forget(&self, buffer: &Buffer) {
+        self.resident.removeAllocation(ProtocolObject::from_ref(&*buffer.inner));
+        self.added.set(true);
+    }
+
+    pub fn used(&self) -> usize {
+        self.device.currentAllocatedSize()
+    }
+
+    pub fn most(&self) -> usize {
+        self.device.recommendedMaxWorkingSetSize() as usize
+    }
+
     pub fn release(&mut self) {
         self.rest();
         for (_, old) in self.scratch.drain() {
@@ -266,13 +279,16 @@ fn outputs(kernel: &str) -> &'static [usize] {
         "squash" | "gelu" | "hyper_write" | "unit_norm" | "gated_norm" | "gate_units" => &[0],
         "to_neural" | "from_neural" | "copy_floats" | "add_bias" | "copy_columns" | "store_half" | "add_floats" | "pool_blocks" | "select_blocks" | "join_attention" => &[1],
         "dense_matmul" | "pick_rows" | "centered_norm" | "hyper_mix" | "causal_conv" | "head_norm_rotate" | "score_blocks" | "score_tiles" => &[2],
-        "recall" | "layer_norm" | "attention" | "local_conv" => &[3],
-        "quantized_matmul" | "quantized_matmul_parts" | "quantized_matmul_rows" | "quantized_matmul_tiles" | "quantized_matmul_wide" | "quantized_matmul_fours" | "quantized_matmul_split" | "blend_experts" => &[4],
+        "recall" | "layer_norm" | "attention" | "attention_tiles" | "local_conv" => &[3],
+        "quantized_matmul" | "quantized_matmul_parts" | "quantized_matmul_rows" | "quantized_matmul_tiles" | "quantized_matmul_wide" | "quantized_matmul_team" | "quantized_matmul_shares" | "quantized_matmul_fours" | "quantized_matmul_split" | "blend_experts" => &[4],
         "turn_patches" => &[2, 3, 4],
         "gated_delta" => &[5, 6],
-        "hyper_blend" => &[5],
+        "delta_tiles" => &[1],
+        "delta_plan" => &[5],
+        "delta_memory" => &[2, 3],
+        "hyper_blend" | "hyper_blend_tiles" => &[5],
         "expert_units" => &[8],
-        "route" => &[1, 2],
+        "route" | "route_few" => &[1, 2],
         other => panic!("kernel {other} does not say what it writes"),
     }
 }

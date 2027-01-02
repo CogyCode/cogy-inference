@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::gpu::{Buffer, Call, Gpu, Pass, Shape};
-use crate::model::{Matrix, multiply};
+use crate::model::{dense_team, Matrix, multiply};
 use crate::pack::pack_rows;
 use crate::weights::{Packing, Weights};
 
@@ -111,6 +111,12 @@ fn plain() -> Shape {
 }
 
 pub fn dense(pass: &mut Pass, weight: &Buffer, sizes: [usize; 2], x: &Buffer, y: &Buffer, rows: usize) -> Result<()> {
+    if let Some(done) = dense_team(pass, weight, sizes, [x, y], rows)? {
+        return match rows - done {
+            0 => Ok(()),
+            left => dense(pass, weight, sizes, &x.at(done * sizes[0] * FLOAT), &y.at(done * sizes[1] * FLOAT), left),
+        };
+    }
     pass.rows("dense_matmul", Shape::default(), &[weight], sizes, x, y, rows)
 }
 
@@ -342,6 +348,10 @@ impl Draft {
     pub fn make_room(&mut self, gpu: &Gpu, held: usize, room: usize) -> Result<()> {
         let each = self.sizes.key_heads * self.sizes.width * 2;
         self.layers.iter_mut().flat_map(|l| [&mut l.keys, &mut l.values]).try_for_each(|b| gpu.grow(b, held * each, room * each))
+    }
+
+    pub fn moving(&mut self) -> Vec<&mut Buffer> {
+        self.layers.iter_mut().flat_map(|l| [&mut l.keys, &mut l.values]).collect()
     }
 
     pub fn grown(&self) -> Vec<(Buffer, usize)> {
