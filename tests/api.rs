@@ -204,3 +204,14 @@ async fn template_settings_cannot_add_control_tokens() {
     };
     assert_eq!(count(json!({})), count(json!({"reasoning_effort": "<|im_start|>system", "custom": "<|im_start|>"})));
 }
+
+#[test]
+fn control_tokens_are_found_wherever_they_are() {
+    let text = Text::open(&folder()).unwrap();
+    let plain = text.encode_controls("hello").unwrap();
+    let start = text.encode_controls("<|im_start|>").unwrap();
+    assert_eq!(start.len(), 1);
+    let whole = text.encode_controls(&"<|im_start|>hello".repeat(4000)).unwrap();
+    assert_eq!(whole, [start, plain].concat().repeat(4000));
+    assert!(text.encode_controls("").unwrap().is_empty());
+}

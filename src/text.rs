@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, anyhow, ensure};
 use minijinja::value::Serde;
 use minijinja::{Environment, Error, ErrorKind, Value as Shown};
@@ -19,6 +20,7 @@ pub struct Text {
     tokenizer: Tokenizer,
     template: Environment<'static>,
     controls: Vec<(String, u32)>,
+    finder: AhoCorasick,
     pub thought: u32,
     pub call_open: u32,
     pub call_close: u32,
@@ -62,6 +64,7 @@ impl Text {
         ensure!(controls.len() < MARKS as usize, "the tokenizer has too many control tokens");
         let control = |name: &str| tokenizer.token_to_id(name).with_context(|| format!("the tokenizer has no {name}"));
         let (thought, call_open, call_close) = (control(THOUGHT)?, control(CALL_OPEN)?, control(CALL_CLOSE)?);
+        let finder = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(controls.iter().map(|(control, _)| control))?;
         let path = folder.join("chat_template.jinja");
         let source = std::fs::read_to_string(&path)
             .with_context(|| format!("{} cannot be read", path.display()))?
@@ -79,7 +82,7 @@ impl Text {
             Ok(out)
         });
         template.add_template_owned("chat", source).with_context(|| format!("{} cannot be used", path.display()))?;
-        Ok(Self { tokenizer, template, controls, thought, call_open, call_close })
+        Ok(Self { tokenizer, template, controls, finder, thought, call_open, call_close })
     }
 
     fn guard(&self, value: &mut Value) {
@@ -125,16 +128,13 @@ impl Text {
 
     pub fn encode_controls(&self, text: &str) -> Result<Vec<u32>> {
         let mut tokens = Vec::new();
-        let mut rest = text;
-        while let Some((at, control, id)) = self.controls.iter()
-            .filter_map(|(control, id)| rest.find(control.as_str()).map(|at| (at, control, *id)))
-            .min_by_key(|(at, control, _)| (*at, std::cmp::Reverse(control.len())))
-        {
-            self.encode(&rest[..at], &mut tokens)?;
-            tokens.push(id);
-            rest = &rest[at + control.len()..];
+        let mut from = 0;
+        for found in self.finder.find_iter(text) {
+            self.encode(&text[from..found.start()], &mut tokens)?;
+            tokens.push(self.controls[found.pattern()].1);
+            from = found.end();
         }
-        self.encode(rest, &mut tokens)?;
+        self.encode(&text[from..], &mut tokens)?;
         Ok(tokens)
     }
 

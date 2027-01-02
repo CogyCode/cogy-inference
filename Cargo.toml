@@ -1,11 +1,12 @@
 [package]
 name = "cogy-inference"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
 
 [dependencies]
+aho-corasick = "1.1.5"
 anyhow = "1.0.106"
 axum = "0.8.9"
 base64 = "0.23.1"
