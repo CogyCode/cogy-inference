@@ -14,11 +14,11 @@ Needs macOS 15 or later and [Rust](https://rustup.rs). Xcode is not needed.
 
 ```
 pip install -U huggingface_hub
-hf download CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B --local-dir Cogy-Qwen4-35B-A3B
+hf download CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B-4bit --local-dir Cogy-Qwen4-35B-A3B-4bit
 git clone https://github.com/CogyCode/cogy-inference.git
 cd cogy-inference
 cargo build --release
-target/release/cogy-inference serve --model ../Cogy-Qwen4-35B-A3B --name qwen --context 65536 --host 127.0.0.1 --port 8080
+target/release/cogy-inference serve --model ../Cogy-Qwen4-35B-A3B-4bit --name qwen --context 65536 --host 127.0.0.1 --port 8080
 ```
 
 ```
@@ -28,11 +28,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Point any OpenAI client at `http://127.0.0.1:8080/v1`.
 
-The model is [Cogy-Qwen4-35B-A3B](https://huggingface.co/CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B), 34.7 GB. You can also [convert the official one](#convert-the-official-model) yourself.
+The model is [Cogy-Qwen4-35B-A3B-4bit](https://huggingface.co/CogniTechSystemsLTD/Cogy-Qwen4-35B-A3B-4bit), 34.7 GB. You can also [convert the official one](#convert-the-official-model) yourself.
 
 ## Speed
 
-One coding session on an M2 Ultra (60-core GPU, 64 GB): 136 replies, 13K to 248K tokens of context, Cogy-Qwen4-35B-A3B 4-bit, `--draft` and `--neural` on.
+One coding session on an M2 Ultra (60-core GPU, 64 GB): 136 replies, 13K to 248K tokens of context, Cogy-Qwen4-35B-A3B-4bit, `--draft` and `--neural` on.
 
 | | |
 |---|---|
